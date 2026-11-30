@@ -71,6 +71,17 @@ v5 (preset "v5", PoCCore(altitude=True)): v4 with the w1 weights (forget cost 1.
   keeps burning until the end of the mission and the drone's map just gets older.
   Medium and high altitude are safe. Start at medium altitude. Observation: + altitude and health channels.
 
+v5 options (30 Nov 2026), each can be switched on alone or together:
+  CONFIDENCE (weights["belief"] = 1): the drone's map keeps a confidence (log-odds) per cell, updated with the
+      sensor model of the altitude (Bayes). A cell becomes fire on the map only with maximal confidence: one look
+      from low altitude (perfect sensor) or two consistent detections from medium / high; it stays fire until the
+      confidence drops below a lower threshold (two medium or three high non-detections, or one low look).
+      A single false alarm or a single missed cell no longer changes the map.
+  LOW IS WORTH MORE (weights["q_med"], weights["q_high"]): quality of a look per altitude, default 0.8 / 0.4;
+      "lowq" uses 0.6 / 0.2 (low stays 1.0), so information from low altitude is worth more.
+  The observation gets one extra channel with the confidence of the local cells (PoCCore(conf_channel=True)),
+  present in every variant so that a model trained with one option can continue training with another.
+
 Evaluation (metrics(), the same for every policy):
     iou           mean acc over the episode (main metric, higher is better)
     t_first       steps until the first fire is in the drone's map (censored at max_steps)
@@ -103,7 +114,8 @@ N_, S_, E_, W_, HOVER = range(5)
 MOVES = {N_: (0, -1), S_: (0, 1), E_: (1, 0), W_: (-1, 0), HOVER: (0, 0)}
 DEFAULT_W = dict(acc=1.0, fix=1.0, exp=0.5, beta=3.0, d=10.0, z_min=10.0, exp_floor=0.0, stale=0.0,
                  age=0.0, fire_mult=10.0, t_fire=20.0, t_empty=60.0, rev=0.0,
-                 forget=0.0, forget_mode="mean", t_forget=30.0, dmg=0.0, loss=0.0)
+                 forget=0.0, forget_mode="mean", t_forget=30.0, dmg=0.0, loss=0.0,
+                 belief=0.0, q_med=0.8, q_high=0.4)
 V3_W = dict(acc=0.3, fix=1.0, exp=0.0, age=1.0, stale=1.0)       # changes on top of DEFAULT_W for preset v3
 V4_W = dict(V3_W, rev=0.1, t_fire=60.0, forget=0.5)               # changes on top of DEFAULT_W for preset v4
 V5_W = dict(V4_W, forget=1.0, dmg=1.0, loss=5.0)                  # v4 w1 + heat damage, for preset v5
@@ -113,7 +125,8 @@ DWELL_AGE = 5
 R_ALT = [3, 7, 15]
 MISS_ALT = [0.0, 0.05, 0.15]
 FA_ALT = [0.0, 0.002, 0.004]
-Q_ALT = [1.0, 0.8, 0.4]
+# look quality per altitude: low 1.0, medium weights["q_med"], high weights["q_high"]
+LMAX, T_IN, T_OUT = 8.0, 7.0, 3.0         # confidence map: log-odds cap, enter-fire and stay-fire thresholds
 HEAT = 0.7                                # intensity above which low flight damages the drone
 DMG_RATE = 0.25                           # damage per step = DMG_RATE * intensity (health starts at 1)
 UP, DOWN = 5, 6
@@ -129,10 +142,10 @@ def _as_list(x, allowed):
 
 class PoCCore:
     def __init__(self, size=64, max_steps=300, fire_every=4, new_rate=0.01, map_types="all", weights=None,
-                 fire_model="native", altitude=False, end_on_loss=False):
+                 fire_model="native", altitude=False, end_on_loss=False, conf_channel=False):
         assert size % OBS == 0
-        self.altitude, self.end_on_loss = altitude, end_on_loss
-        self.n_ch = N_CH + (2 if altitude else 0)
+        self.altitude, self.end_on_loss, self.conf_channel = altitude, end_on_loss, conf_channel
+        self.n_ch = N_CH + (2 if altitude else 0) + (1 if conf_channel else 0)
         self.n_actions = 7 if altitude else 5
         self.size, self.max_steps, self.fire_every, self.new_rate = size, max_steps, fire_every, new_rate
         self.map_types = _as_list(map_types, MAP_TYPES)
@@ -151,6 +164,7 @@ class PoCCore:
         self.pos = np.array([n // 2, n - 2])                 # x, y: bottom middle
         self.B = np.zeros((n, n), dtype=bool)                # believed burning
         self.det_ever = np.zeros((n, n), dtype=bool)         # burning cells correctly detected at least once
+        self.L = np.zeros((n, n))                            # confidence (log-odds) that a cell burns
         self.burnt_known = np.zeros((n, n), dtype=bool)
         self.seen = np.zeros((n, n), dtype=bool)
         self.last_seen = np.full((n, n), -10 ** 6, dtype=float)
@@ -197,12 +211,24 @@ class PoCCore:
             obs = np.where(F, u >= MISS_ALT[self.alt], u < FA_ALT[self.alt])
         else:
             obs = F
-        q = Q_ALT[self.alt] if self.altitude else 1.0
-        changed = Bw != obs
+        q = (1.0, wt["q_med"], wt["q_high"])[self.alt] if self.altitude else 1.0
+        if wt["belief"]:
+            Lw = self.L[y0:y1, x0:x1]
+            m = MISS_ALT[self.alt] if self.altitude else 0.0
+            fa = FA_ALT[self.alt] if self.altitude else 0.0
+            if m == 0.0 and fa == 0.0:                             # perfect sensor: certainty
+                Lw[:] = np.where(obs, LMAX, -LMAX)
+            else:
+                Lw += np.where(obs, np.log((1 - m) / fa), np.log(m / (1 - fa)))
+                np.clip(Lw, -LMAX, LMAX, out=Lw)
+            new = (Lw >= T_IN) | (Bw & (Lw >= T_OUT))
+        else:
+            new = obs
+        changed = Bw != new
         fix = 0.0
         if changed.any():
-            improve = (obs == F) & (Bw != F)                       # map entry becomes right
-            worsen = (obs != F) & (Bw == F)                        # map entry becomes wrong (sensor error)
+            improve = (new == F) & (Bw != F)                       # map entry becomes right
+            worsen = (new != F) & (Bw == F)                        # map entry becomes wrong (sensor error)
             wgt = np.ones(F.shape)
             hot = improve & F & ~self.det_ever[y0:y1, x0:x1]       # first detection of a burning cell: focus bonus
             if hot.any():
@@ -228,12 +254,12 @@ class PoCCore:
         g = age[known]
         self.gap_sum += float(np.minimum(g, AGE_CAP).sum())
         self.gap_n += int(g.size)
-        self.B[y0:y1, x0:x1] = obs
-        self.det_ever[y0:y1, x0:x1] |= obs & F
+        self.B[y0:y1, x0:x1] = new
+        self.det_ever[y0:y1, x0:x1] |= new & F
         self.burnt_known[y0:y1, x0:x1] = w.burnt[y0:y1, x0:x1]
         self.seen[y0:y1, x0:x1] = True
         self.last_seen[y0:y1, x0:x1] = self.t - age_new
-        if self.t_first is None and self.B.any():
+        if self.t_first is None and (self.B & w.burning).any():     # real fire on the map (not a false alarm)
             self.t_first = self.t
         for f in self.foci:                                        # focus point inside the view
             if f[3] < 0 and y0 <= f[0] < y1 and x0 <= f[1] < x1:
@@ -316,15 +342,20 @@ class PoCCore:
         wt = self.w
         if not self.B.any():
             return 0.0
-        age = np.minimum(AGE_CAP, self.t - self.last_seen[self.B]).astype(float)
-        self.forgot_sum += float((age > wt["t_forget"]).mean())
-        lab, k = label(self.B, structure=EIGHT)
-        ids = lab[self.B]
-        region_age = np.bincount(ids, weights=age, minlength=k + 1)[1:] / np.maximum(np.bincount(ids, minlength=k + 1)[1:], 1)
-        self.oldest_sum += float(region_age.max())
-        self.known_steps += 1
+        def region_ages(B):
+            age = np.minimum(AGE_CAP, self.t - self.last_seen[B]).astype(float)
+            lab, k = label(B, structure=EIGHT)
+            ids = lab[B]
+            return age, np.bincount(ids, weights=age, minlength=k + 1)[1:] / np.maximum(np.bincount(ids, minlength=k + 1)[1:], 1)
+        real = self.B & (self.world.burning | self.world.burnt)  # metrics: map cells that are or were real fire
+        if real.any():
+            a_real, r_real = region_ages(real)
+            self.forgot_sum += float((a_real > wt["t_forget"]).mean())
+            self.oldest_sum += float(r_real.max())
+            self.known_steps += 1
         if not wt["forget"]:
             return 0.0
+        age, region_age = region_ages(self.B)                       # the cost uses the whole map
         if wt["forget_mode"] == "max":
             return float(min(1.0, region_age.max() / wt["t_forget"]))
         return float(np.minimum(1.0, age / wt["t_forget"]).mean())
@@ -355,6 +386,12 @@ class PoCCore:
         if self.altitude:
             o[8] = self.alt / 2.0
             o[9] = self.health
+        if self.conf_channel:                                      # confidence of the local cells, 0.5 = unknown
+            if self.w["belief"]:
+                conf = (self.L + LMAX) / (2 * LMAX)
+            else:
+                conf = np.where(self.B, 1.0, np.where(self.seen, 0.0, 0.5))
+            o[-1] = self._crop(conf, 0.5)
         return o
 
     def metrics(self):
@@ -416,9 +453,10 @@ class PoCEnv(gym.Env):
     metadata = {"render_modes": []}
 
     def __init__(self, size=64, max_steps=300, fire_every=4, new_rate=0.01, map_types="all", weights=None,
-                 action_mode="primitive", grid=8, horizon=8, altitude=False):
+                 action_mode="primitive", grid=8, horizon=8, altitude=False, conf_channel=False):
         self.core = PoCCore(size=size, max_steps=max_steps, fire_every=fire_every, new_rate=new_rate,
-                            map_types=map_types, weights=weights, altitude=altitude, end_on_loss=True)
+                            map_types=map_types, weights=weights, altitude=altitude, end_on_loss=True,
+                            conf_channel=conf_channel)
         assert not (altitude and action_mode == "goto"), "goto actions are not combined with altitude"
         self.observation_space = spaces.Box(0.0, 1.0, shape=(self.core.n_ch, OBS, OBS), dtype=np.float32)
         self.action_mode = action_mode

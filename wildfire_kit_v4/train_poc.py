@@ -16,6 +16,8 @@ Version 4 (v3 + reversal penalty + a per-step cost for known fire that is being 
     python train_poc.py --preset v4 --forget-mode max --fire-every 4 --out runs/v4_max_fe4   # most forgotten fire
 Version 5 (v4 w1 + altitude: up/down actions, noisier sensor higher up, heat damage when low over fire):
     python train_poc.py --preset v5 --fire-every 4 --out runs/v5_fe4
+    options (30 Nov): --belief (fire on the map only with maximal confidence), --q-med 0.6 --q-high 0.2 (low is worth
+    more), --conf-channel (confidence channel in the observation, needed to continue a model with another option)
 Evaluate a saved model only:
     python train_poc.py --steps 0 --init-from runs/poc_fe4/model.zip --fire-every 4 --out runs/poc_fe4_eval
 
@@ -118,6 +120,10 @@ def main():
     ap.add_argument("--altitude", action="store_true", help="altitude actions, noisy sensor, heat damage (on in v5)")
     ap.add_argument("--w-dmg", type=float, default=None, help="v5: penalty per unit of heat damage")
     ap.add_argument("--w-loss", type=float, default=None, help="v5: penalty when the drone is lost")
+    ap.add_argument("--belief", action="store_true", help="confidence map: fire only with maximal confidence")
+    ap.add_argument("--q-med", type=float, default=None, help="quality of a medium-altitude look (default 0.8)")
+    ap.add_argument("--q-high", type=float, default=None, help="quality of a high-altitude look (default 0.4)")
+    ap.add_argument("--conf-channel", action="store_true", help="add the confidence channel to the observation")
     ap.add_argument("--action-mode", choices=["primitive", "goto"], default="primitive")
     ap.add_argument("--grid", type=int, default=8, help="goto: the map is split into grid x grid sectors")
     ap.add_argument("--horizon", type=int, default=8, help="goto: maximum drone steps per decision")
@@ -150,11 +156,13 @@ def main():
                      ("fire_mult", args.fire_mult), ("t_fire", args.t_fire), ("t_empty", args.t_empty),
                      ("rev", args.w_rev), ("beta", args.beta), ("forget", args.w_forget),
                      ("forget_mode", args.forget_mode), ("t_forget", args.t_forget), ("dmg", args.w_dmg),
-                     ("loss", args.w_loss)]:
+                     ("loss", args.w_loss), ("q_med", args.q_med), ("q_high", args.q_high)]:
         if val is not None:
             weights[key] = val
+    if args.belief:
+        weights["belief"] = 1.0
     env_kw = dict(size=args.size, max_steps=args.max_steps, fire_every=args.fire_every, new_rate=args.new_rate,
-                  weights=weights, altitude=args.altitude)
+                  weights=weights, altitude=args.altitude, conf_channel=args.conf_channel)
     metrics = METRICS + (ALT_METRICS if args.altitude else [])
     act_kw = dict(action_mode=args.action_mode, grid=args.grid, horizon=args.horizon)
     print(f"PoC | size {args.size} | fire every {args.fire_every} steps | new fire rate {args.new_rate} | "
