@@ -1,0 +1,512 @@
+{
+  "train_fps": 309,
+  "train_minutes": 42.4,
+  "args": {
+    "steps": 500000,
+    "n_envs": 16,
+    "n_steps": 512,
+    "ent_coef": 0.005,
+    "re_weight": 20.0,
+    "rc_weight": 5.0,
+    "seed": 42,
+    "out": "runs/B5_rc5",
+    "subproc": true,
+    "vecnorm": true,
+    "start_alt": 1,
+    "size": 128,
+    "device": "cpu",
+    "maps": "rolling_hills,mountain_valley,dense_forest,farmland",
+    "test_maps": "lake_shore,urban_interface",
+    "difficulty": "easy,medium",
+    "test_difficulty": "medium",
+    "eval_episodes": 20,
+    "fire_models": "rothermel",
+    "test_fire_models": "rothermel"
+  },
+  "curve": [
+    {
+      "return": 0.5219035432511165,
+      "return_std": 0.9485414562441323,
+      "staleness": 0.9928844108581544,
+      "lost_heat_per_ep": 0.0,
+      "lost_battery_per_ep": 0.0,
+      "alt_share": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "fire_cov": 0.003964129447458078,
+      "fire_cov_std": 0.00538795901520626,
+      "fire_cov_crit": 0.003118830883841287,
+      "fire_cov_crit_std": 0.003842880458872644,
+      "fire_cov_episodes": 5,
+      "fire_steps_share": 1.0,
+      "steps": 90112,
+      "minutes": 4.8,
+      "return_stoch": 0.6926070727612745,
+      "staleness_stoch": 0.9910073370138803
+    },
+    {
+      "return": 1.8408628611237436,
+      "return_std": 2.8747221777226244,
+      "staleness": 0.9900394078095754,
+      "lost_heat_per_ep": 0.0,
+      "lost_battery_per_ep": 0.0,
+      "alt_share": [
+        0.0,
+        0.79,
+        0.21
+      ],
+      "fire_cov": 0.005806875249110547,
+      "fire_cov_std": 0.0102569548526545,
+      "fire_cov_crit": 0.007673601563656535,
+      "fire_cov_crit_std": 0.014287321328489826,
+      "fire_cov_episodes": 5,
+      "fire_steps_share": 1.0,
+      "steps": 180224,
+      "minutes": 9.7,
+      "return_stoch": 1.9774943089247299,
+      "staleness_stoch": 0.9715298288688592
+    },
+    {
+      "return": 0.41840743210116305,
+      "return_std": 1.330295177862352,
+      "staleness": 0.9910838790337244,
+      "lost_heat_per_ep": 0.0,
+      "lost_battery_per_ep": 0.0,
+      "alt_share": [
+        0.0,
+        0.84,
+        0.16
+      ],
+      "fire_cov": 0.00311899868095468,
+      "fire_cov_std": 0.0038416568866100173,
+      "fire_cov_crit": 0.002927121389196052,
+      "fire_cov_crit_std": 0.0037466472593105397,
+      "fire_cov_episodes": 5,
+      "fire_steps_share": 1.0,
+      "steps": 270336,
+      "minutes": 14.6,
+      "return_stoch": 1.4955461224632227,
+      "staleness_stoch": 0.9781435654155388
+    },
+    {
+      "return": 0.776585405510003,
+      "return_std": 0.9404982837807834,
+      "staleness": 0.9729291045268378,
+      "lost_heat_per_ep": 0.0,
+      "lost_battery_per_ep": 0.0,
+      "alt_share": [
+        0.0,
+        0.14,
+        0.86
+      ],
+      "fire_cov": 0.030228487773120823,
+      "fire_cov_std": 0.024871807824286062,
+      "fire_cov_crit": 0.03203932940776092,
+      "fire_cov_crit_std": 0.0264118663224536,
+      "fire_cov_episodes": 5,
+      "fire_steps_share": 1.0,
+      "steps": 360448,
+      "minutes": 19.5,
+      "return_stoch": 3.5648161717684346,
+      "staleness_stoch": 0.9518172478278478
+    },
+    {
+      "return": 2.1669656465660654,
+      "return_std": 2.6638381328863043,
+      "staleness": 0.9725267063776653,
+      "lost_heat_per_ep": 0.0,
+      "lost_battery_per_ep": 0.0,
+      "alt_share": [
+        0.0,
+        0.15,
+        0.85
+      ],
+      "fire_cov": 0.03276311890212884,
+      "fire_cov_std": 0.027078757046382032,
+      "fire_cov_crit": 0.033536239476171945,
+      "fire_cov_crit_std": 0.027183511441424623,
+      "fire_cov_episodes": 5,
+      "fire_steps_share": 1.0,
+      "steps": 450560,
+      "minutes": 24.2,
+      "return_stoch": 7.018018864108404,
+      "staleness_stoch": 0.9357457300424576
+    },
+    {
+      "return": 0.9730734519571966,
+      "return_std": 1.239540747931488,
+      "staleness": 0.9726852481365205,
+      "lost_heat_per_ep": 0.0,
+      "lost_battery_per_ep": 0.0,
+      "alt_share": [
+        0.0,
+        0.16,
+        0.84
+      ],
+      "fire_cov": 0.030437009238670064,
+      "fire_cov_std": 0.0364676841364196,
+      "fire_cov_crit": 0.030567257148133485,
+      "fire_cov_crit_std": 0.03703200846362539,
+      "fire_cov_episodes": 5,
+      "fire_steps_share": 1.0,
+      "steps": 540672,
+      "minutes": 29.2,
+      "return_stoch": 4.046824716546389,
+      "staleness_stoch": 0.9575284398396811
+    }
+  ],
+  "final": {
+    "train_maps": {
+      "random": {
+        "return": 2.204255043459569,
+        "return_std": 6.911572187405623,
+        "staleness": 0.9808867895766527,
+        "lost_heat_per_ep": 0.2,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.34,
+          0.33,
+          0.33
+        ],
+        "fire_cov": 0.011237478697730004,
+        "fire_cov_std": 0.01825858426620815,
+        "fire_cov_crit": 0.00946028660448024,
+        "fire_cov_crit_std": 0.01589029709348807,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "lawnmower": {
+        "return": 5.8418918784872975,
+        "return_std": 1.4860425611127455,
+        "staleness": 0.9719469381570816,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "fire_cov": 0.02227395336524279,
+        "fire_cov_std": 0.006858538932426473,
+        "fire_cov_crit": 0.021444503058856677,
+        "fire_cov_crit_std": 0.007106835966037737,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "greedy": {
+        "return": 13.012482917870596,
+        "return_std": 9.21712822116145,
+        "staleness": 0.9487734279334546,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.82,
+          0.18
+        ],
+        "fire_cov": 0.043293478850701776,
+        "fire_cov_std": 0.030118353086810077,
+        "fire_cov_crit": 0.053667419656021044,
+        "fire_cov_crit_std": 0.04256526000460013,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "ppo": {
+        "return": 0.6734167253307245,
+        "return_std": 2.8311431106201876,
+        "staleness": 0.9499967498282592,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.11,
+          0.89
+        ],
+        "fire_cov": 0.05906360212539953,
+        "fire_cov_std": 0.051954049476293535,
+        "fire_cov_crit": 0.0592328272444138,
+        "fire_cov_crit_std": 0.05617711043753367,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "ppo_stoch": {
+        "return": 5.667286231668242,
+        "return_std": 10.959669243902844,
+        "staleness": 0.9344413353301795,
+        "lost_heat_per_ep": 0.1,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.03,
+          0.12,
+          0.85
+        ],
+        "fire_cov": 0.06636323307243734,
+        "fire_cov_std": 0.05513021750748079,
+        "fire_cov_crit": 0.0681854329133457,
+        "fire_cov_crit_std": 0.05823291741446205,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "ppo_3drones": {
+        "return": -33.962656368080665,
+        "return_std": 29.56057385201275,
+        "staleness": 0.9391072956720989,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.12,
+          0.88
+        ],
+        "fire_cov": 0.11576896842729052,
+        "fire_cov_std": 0.08146828855559687,
+        "fire_cov_crit": 0.11676080772353573,
+        "fire_cov_crit_std": 0.08755986392400064,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "greedy_3drones": {
+        "return": 35.410265517188364,
+        "return_std": 16.821158488817503,
+        "staleness": 0.8668657297740381,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.95,
+          0.05
+        ],
+        "fire_cov": 0.11896134092937424,
+        "fire_cov_std": 0.07068132868582962,
+        "fire_cov_crit": 0.13621031298994296,
+        "fire_cov_crit_std": 0.07739597629187857,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      }
+    },
+    "unseen_maps": {
+      "random": {
+        "return": 1.623472161129738,
+        "return_std": 4.025318118981599,
+        "staleness": 0.9861195569231844,
+        "lost_heat_per_ep": 0.25,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.33,
+          0.33,
+          0.34
+        ],
+        "fire_cov": 0.005805845098381798,
+        "fire_cov_std": 0.007593304492761119,
+        "fire_cov_crit": 0.006252640942953834,
+        "fire_cov_crit_std": 0.008382467137569587,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "lawnmower": {
+        "return": 6.073376228831118,
+        "return_std": 1.8737104207792223,
+        "staleness": 0.9697383702099323,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "fire_cov": 0.023597574986078212,
+        "fire_cov_std": 0.010060833640150538,
+        "fire_cov_crit": 0.02357302046206098,
+        "fire_cov_crit_std": 0.010370837580582735,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "greedy": {
+        "return": 12.39331092267036,
+        "return_std": 8.129077524355404,
+        "staleness": 0.9529424491624037,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.84,
+          0.16
+        ],
+        "fire_cov": 0.03821741498918559,
+        "fire_cov_std": 0.02231398535389893,
+        "fire_cov_crit": 0.04923403559859082,
+        "fire_cov_crit_std": 0.037994335381215286,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "ppo": {
+        "return": 1.8038455707825958,
+        "return_std": 1.9669747574647714,
+        "staleness": 0.9561675299306712,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.15,
+          0.85
+        ],
+        "fire_cov": 0.04595854297795139,
+        "fire_cov_std": 0.03338970997584714,
+        "fire_cov_crit": 0.04996538892487429,
+        "fire_cov_crit_std": 0.038041698044832144,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "ppo_stoch": {
+        "return": 4.558160513322347,
+        "return_std": 4.209324903545722,
+        "staleness": 0.9478147075714931,
+        "lost_heat_per_ep": 0.1,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.02,
+          0.16,
+          0.82
+        ],
+        "fire_cov": 0.052713759514948465,
+        "fire_cov_std": 0.036549303605978876,
+        "fire_cov_crit": 0.05124049199498896,
+        "fire_cov_crit_std": 0.03453856319417311,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "ppo_3drones": {
+        "return": -26.41700420285482,
+        "return_std": 22.795157118340523,
+        "staleness": 0.9537503883242608,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.16,
+          0.84
+        ],
+        "fire_cov": 0.07825113785368887,
+        "fire_cov_std": 0.05932736161996163,
+        "fire_cov_crit": 0.08441140390454925,
+        "fire_cov_crit_std": 0.06407032778643282,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "greedy_3drones": {
+        "return": 35.96012523377501,
+        "return_std": 12.88852039523392,
+        "staleness": 0.8660923198809225,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.95,
+          0.05
+        ],
+        "fire_cov": 0.10875869061000787,
+        "fire_cov_std": 0.0447755139036598,
+        "fire_cov_crit": 0.132973894352266,
+        "fire_cov_crit_std": 0.05445619228448144,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      }
+    }
+  },
+  "cross_simulator": {
+    "rothermel": {
+      "random": {
+        "return": 0.5691536207825852,
+        "return_std": 2.373795291246509,
+        "staleness": 0.9871224266898633,
+        "lost_heat_per_ep": 0.25,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.34,
+          0.33,
+          0.34
+        ],
+        "fire_cov": 0.005919806067300669,
+        "fire_cov_std": 0.007686956708672251,
+        "fire_cov_crit": 0.0054480945690351945,
+        "fire_cov_crit_std": 0.006539975757169156,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "lawnmower": {
+        "return": 5.942524346175704,
+        "return_std": 1.7324918870903987,
+        "staleness": 0.9733342376947401,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "fire_cov": 0.022402704377082645,
+        "fire_cov_std": 0.007966586009015147,
+        "fire_cov_crit": 0.02216510157258749,
+        "fire_cov_crit_std": 0.008467080958330465,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "greedy": {
+        "return": 14.891306233931383,
+        "return_std": 8.616644328354724,
+        "staleness": 0.9413772274851799,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.87,
+          0.13
+        ],
+        "fire_cov": 0.05060956182883236,
+        "fire_cov_std": 0.026255193276418787,
+        "fire_cov_crit": 0.06158581565223774,
+        "fire_cov_crit_std": 0.03889221654974536,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "ppo": {
+        "return": 1.7693548709265348,
+        "return_std": 2.7068858400761893,
+        "staleness": 0.9494806934495769,
+        "lost_heat_per_ep": 0.0,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.0,
+          0.13,
+          0.87
+        ],
+        "fire_cov": 0.05480697350594409,
+        "fire_cov_std": 0.045903401597536704,
+        "fire_cov_crit": 0.05795496914281769,
+        "fire_cov_crit_std": 0.05060896261259283,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      },
+      "ppo_stoch": {
+        "return": 5.138839268961901,
+        "return_std": 4.283008332457532,
+        "staleness": 0.9334612711892853,
+        "lost_heat_per_ep": 0.1,
+        "lost_battery_per_ep": 0.0,
+        "alt_share": [
+          0.02,
+          0.14,
+          0.84
+        ],
+        "fire_cov": 0.06486768419123277,
+        "fire_cov_std": 0.034476775857613606,
+        "fire_cov_crit": 0.06651764809003817,
+        "fire_cov_crit_std": 0.039208230221982054,
+        "fire_cov_episodes": 20,
+        "fire_steps_share": 1.0
+      }
+    }
+  }
+}

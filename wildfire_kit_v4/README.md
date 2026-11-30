@@ -1,3 +1,7 @@
+## B5 - increased RC reward
+
+B5 vs. B4. B5 differs from B4 in a single change: the training weight of the R_C reward term (freshness of information on the critical parts of the fire) is 5 instead of 1 (--rc-weight 5). Everything else is identical: 500k steps, ent_coef 0.005, re_weight 20, seed 42. Evaluation still uses the old reward weights, so returns are comparable with B1–B4. Fire coverage improved: fire_cov for the deterministic policy is 0.059 on training maps (B4: 0.020) and 0.046 on unseen maps (B4: 0.014), with similar gains for the stochastic policy. All of these differences exceed the statistical threshold and reach the level of the greedy baseline. On the other metrics there is no improvement: the share of detected fires (93/120 and 107/120 vs. 97/120 and 100/120) and the censored detection latency are within noise, while the return and the post-detection return are significantly lower for the deterministic policy (ret_post 1.19 vs. 4.98). A possible explanation is that the policy now spends more effort staying on the fire than covering the map, but the reward components were not measured separately. Results come from a single seed (42), so marginal differences are only indicative.
+
 ## B4 — Increased Exploration Reward
 
 ### 1. Changes Compared to B3

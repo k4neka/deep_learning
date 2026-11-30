@@ -27,6 +27,10 @@ v7 (changes vs v6; printout only, training unchanged):
     coverage metrics from baselines.evaluate), and the cross-simulator part prints two extra tables.
     They are also in results.json. Needs the matching baselines.py (evaluate() returning these keys).
 
+v8 (changes vs v7; training unchanged unless the new option is set):
+  * --rc-weight (default 1.0 = v6 default): reward weight of R_C (fire-coverage level) in TRAINING only,
+    next to --re-weight. evaluate() still uses the default weights, so returns stay comparable with B1-B4.
+
 Usage:
     python train_ppo.py --steps 50000 --n-envs 8 --subproc --out runs/smoke      # quick test
     python train_ppo.py --steps 3000000 --n-envs 32 --subproc --out runs/ppo     # real run (VSC)
@@ -97,6 +101,8 @@ def main():
                     help="PPO entropy bonus weight (0.02 = value used in B1 and B2)")
     ap.add_argument("--re-weight", type=float, default=2.0,
                     help="reward weight of R_E (exploration) in TRAINING only; 2.0 = v6 default (B1-B3)")
+    ap.add_argument("--rc-weight", type=float, default=1.0,
+                    help="reward weight of R_C (fire-coverage level) in TRAINING only; 1.0 = v6 default (B1-B4)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="runs/ppo")
     ap.add_argument("--subproc", action="store_true")
@@ -125,7 +131,7 @@ def main():
     print(f"training maps: {args.maps} | held-out maps: {args.test_maps} | difficulty: {args.difficulty} | "
           f"fire models: {args.fire_models}", flush=True)
     print(f"envs: {args.n_envs} | rollout batch: {args.n_envs} x {args.n_steps} = {args.n_envs * args.n_steps} | "
-          f"reward normalisation (VecNormalize): {args.vecnorm} | ent_coef: {args.ent_coef} | re_weight: {args.re_weight}", flush=True)
+          f"reward normalisation (VecNormalize): {args.vecnorm} | ent_coef: {args.ent_coef} | re_weight: {args.re_weight} | rc_weight: {args.rc_weight}", flush=True)
     if args.n_envs > cores:
         print(f"WARNING: --n-envs {args.n_envs} is larger than the {cores} cores available; "
               f"the simulators will compete for CPU time", flush=True)
@@ -137,7 +143,7 @@ def main():
                        env_kwargs=dict(start_alt=args.start_alt, size=args.size,
                                        map_types=args.maps, difficulty=args.difficulty,
                                        fire_models=args.fire_models,
-                                       reward_w=dict(E=args.re_weight)))
+                                       reward_w=dict(E=args.re_weight, C=args.rc_weight)))
     if args.vecnorm:
         # reward only: observations are images for the CNN and must stay as they are,
         # so evaluate() (which has its own, un-normalised environments) stays comparable.
