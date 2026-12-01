@@ -1,3 +1,70 @@
+## B8 — Macro Actions and Forgotten-Fire Penalty
+
+### 1. Objective
+
+B8 investigates whether replacing primitive drone actions with higher-level macro actions improves wildfire monitoring behaviour.
+
+Instead of selecting an individual movement or altitude action at every step, the policy selects a target sector and an altitude. A low-level controller then moves the drone towards the selected sector.
+
+The experiment also examines whether combining macro actions with the forgotten-fire penalty introduced in B7 improves the policy's ability to revisit and monitor the fire front.
+
+### 2. Macro Action Design
+
+The action space consists of:
+
+- **Target sector:** the map is divided into an 8 × 8 grid.
+- **Target altitude:** one of three altitude levels (0, 1 or 2).
+
+This results in 192 possible macro actions (8 × 8 × 3).
+
+Each macro action is executed for up to 8 low-level simulation steps. The low-level controller handles the movement towards the selected sector and the corresponding altitude adjustment.
+
+The macro environment retains the existing observation structure and wildfire simulation.
+
+### 3. Experimental Setup
+
+B8 consists of two experiments:
+
+| Setting | B8a | B8b |
+|---|---|---|
+| Action mode | Macro | Macro |
+| Macro grid | 8 × 8 | 8 × 8 |
+| Macro horizon | 8 | 8 |
+| Exploration reward (R_E) | 20 | 20 |
+| Coverage reward (R_C) | 1 | 1 |
+| Forgotten-fire penalty (R_F) | 0 | 5 |
+| Entropy coefficient | 0.005 | 0.005 |
+| Requested training steps | 500,000 | 500,000 |
+| Random seed | 42 | 42 |
+| Parallel environments | 16 | 16 |
+| Fire model | Rothermel | Rothermel |
+
+B8a investigates the effect of macro actions without the forgotten-fire penalty.
+
+B8b combines macro actions with the B7 forgotten-fire penalty (`--forget-weight 5`). As in B7, enabling this penalty also disables episode termination on drone loss during training, unless explicitly overridden. Therefore, the comparison between B8a and B8b includes both the additional reward term and this training behaviour change.
+
+Both experiments use the same training maps, held-out maps, difficulty settings and evaluation configuration.
+
+### 4. Evaluation
+
+Both policies are evaluated using deterministic and stochastic action selection.
+
+The evaluation includes the training maps and previously unseen maps, with 20 episodes per map split. The comparison includes the existing baseline policies (random, lawnmower and greedy) and the PPO policies.
+
+The evaluation focuses on:
+
+- Episode return and criticality-weighted information staleness.
+- Fire detection and fire coverage.
+- Criticality-weighted fire coverage.
+- Drone losses caused by heat or battery depletion.
+- Altitude distribution and monitoring behaviour.
+
+### 5. Results and Conclusion
+
+Results: pending.
+
+The purpose of B8 is to determine whether higher-level macro actions provide a more effective control strategy for wildfire monitoring, and whether combining them with the forgotten-fire penalty improves monitoring behaviour.
+
 ### B7: Forgotten-fire penalty (R_F)
 
 **Idea.** Inspired by the `forget` term in the classmate's PoC environment. The
