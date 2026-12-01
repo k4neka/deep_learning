@@ -42,7 +42,7 @@ BASE_RADIUS = 2                    # cells around the base where drones recharge
 # ---- reward v6 (coverage level / explore / detect - penalties) ----------------------------------
 # All positive terms and both error terms are fractions in [0, 1] of their own natural mass
 # (map K-mass or fire mass), so they live on one scale. C = 1 because R_C is the evaluation metric.
-REWARD_W = dict(E=2.0, D=3.0, C=1.0, FP=0.5, FN=0.5, loss=5.0, stag=0.0)
+REWARD_W = dict(E=2.0, D=3.0, C=1.0, FP=0.5, FN=0.5, loss=5.0, stag=0.0, P=0.0)
 REVISIT_T = 30                     # no longer used by the reward (kept so old imports do not break)
 A_MIN_FRAC = 0.01                  # floor of the shared denominator Z_t (fraction of sum K_c)
 MONITOR_MIN_GAIN = 0.1             # min quality gain dQ = max(0, Q_sensor - Q^-) that counts as useful progress
@@ -278,6 +278,11 @@ class SwarmCore:
         st["fp"] += float((mass * (~cl & ob)).sum())                    # reported fire where the sensor resolves none
         st["fn"] += float((mass * (cl & ~ob)).sum())                    # resolved fire that was missed
 
+    def _patrol(self, crit, q):
+        """R_P (a2): freshness of burning cells ABOVE the floor that a wide high-altitude look gives (QUALITY[2]).
+        A drone parked at high altitude keeps fresh at QUALITY[2] and earns 0; sharp low looks have to be renewed."""
+        return float((crit * np.maximum(0.0, self.fresh - QUALITY[2])).sum() / (crit.sum() + 1.0))
+
     def _end_stats(self):
         """Reward components of the step (group level) and update the 'already detected' memory."""
         st, K, F = self._st, self._K, self._F
@@ -292,6 +297,7 @@ class SwarmCore:
             R_E=float((K * dq).sum() / (k_sum + EPS)) * (1.0 - cov),   # exploring matters less once fire is covered
             R_D=float((K * F * (det & ~prev)).sum() / (z + EPS)),
             R_C=cov,
+            R_P=self._patrol(crit, q),
             P_FP=st["fp"] / (k_sum + EPS),
             P_FN=st["fn"] / (z + EPS))
         self.detected_ever |= det
@@ -370,7 +376,8 @@ class SwarmCore:
         rw = self.reward_w
         reward = (rw["E"] * comp["R_E"] + rw["D"] * comp["R_D"] + rw["C"] * comp["R_C"]
                   - rw["FP"] * comp["P_FP"] - rw["FN"] * comp["P_FN"]
-                  - rw["loss"] * lost_now - rw["stag"] * stag)
+                  - rw["loss"] * lost_now - rw["stag"] * stag
+                  + rw["P"] * comp["R_P"])
         crit = self.criticality()
         penalty = float((crit * self.staleness()).sum() / (crit.sum() + 1.0))
         coverage = comp["R_C"]

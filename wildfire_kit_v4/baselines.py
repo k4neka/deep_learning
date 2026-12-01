@@ -1,4 +1,7 @@
-"""Baseline strategies and a shared evaluation routine (v4: --fire-model picks the fire-spread engine)."""
+"""Baseline strategies and a shared evaluation routine (v4: --fire-model picks the fire-spread engine).
+
+Merged version: classmate's evaluate() (staleness_ci95, staleness_eps, coverage, seeds) + own reward-independent
+fire-coverage metrics (fire_cov, fire_cov_crit, ...). Both sets of keys are returned; nothing else was changed."""
 import numpy as np
 from env import SwarmCore, UP, DOWN, VIEW_RADIUS
 from world import MAP_TYPES, DIFFICULTY
@@ -82,32 +85,36 @@ def evaluate(policy, n_drones=1, seeds=range(1000, 1030), size=128, max_steps=30
              map_types="random", difficulty="medium", safety_return=True, fire_models="native"):
     """Each seed gets a map type, difficulty and fire engine drawn from the given lists. Returns a metric dict.
 
+    Main metric: "staleness" = criticality-weighted staleness of the team map, averaged over the
+    mission (lower is better). "staleness_eps" keeps one value per seed, in seed order, so two
+    policies evaluated on the same seeds can be compared mission by mission (paired comparison).
+
     Two reward-independent fire-coverage metrics (evaluation only, they use no reward weights):
       fire_cov       C_t      = (# burning cells detected this step) / (# burning cells on the map)
       fire_cov_crit  C_t^crit = sum of criticality() over the detected burning cells / sum of criticality() over all burning cells
     'Detected' is exactly the simulator's own per-step detection mask (core._st["det"], the one R_D is built from):
     a burning cell lying inside the field of view of at least one drone, at that drone's altitude, that the sensor
-    actually reported (miss probability, smoke and the 'small fires vanish' resolution limit of the high altitude
-    are therefore included). It is a union over drones, so a cell seen by several drones counts once. It is the
+    actually reported. It is a union over drones, so a cell seen by several drones counts once. It is the
     instantaneous coverage of this step (no memory of earlier looks). Dead drones observe nothing.
-    Division by zero: a step without any burning cell has no defined coverage and is left out of the episode mean
-    (criticality() is >= fire_map, so the criticality sum is zero exactly when no cell burns). An episode without
-    any burning step gives nan and is left out of the mean over episodes. Episodes are weighted equally.
+    Division by zero: a step without any burning cell has no defined coverage and is left out of the episode mean.
+    An episode without any burning step gives nan and is left out of the mean over episodes. Episodes are weighted equally.
     """
     core = SwarmCore(size=size, n_drones=n_drones, max_steps=max_steps, start_alt=start_alt,
                      map_types=map_types, difficulty=difficulty, safety_return=safety_return,
                      fire_models=fire_models)
-    rets, pens, lost, alt = [], [], {"heat": 0, "battery": 0}, np.zeros(3)
-    covs, covs_crit, fire_share = [], [], []
+    rets, pens, covs, lost, alt = [], [], [], {"heat": 0, "battery": 0}, np.zeros(3)
+    fcovs, fcovs_crit, fire_share = [], [], []              # fire_cov metrics (one value per episode)
+    seeds = list(seeds)
     for s in seeds:
         core.reset(seed=s)
         policy.reset(core)
-        ret, p_sum, done = 0.0, 0.0, False
-        c_obs, c_crit = [], []                              # per-step coverage, only steps with fire
+        ret, p_sum, c_sum, done = 0.0, 0.0, 0.0, False
+        c_obs, c_crit = [], []                              # per-step fire coverage, only steps with fire
         while not done:
             r, done, info = core.step([policy.act(core, i) for i in range(n_drones)])
             ret += r
             p_sum += info["penalty"]
+            c_sum += info["coverage"]
             burning = core._F > 0                           # fire cells of this step (same mask as in the simulator)
             n_burn = int(burning.sum())
             if n_burn:
@@ -117,22 +124,29 @@ def evaluate(policy, n_drones=1, seeds=range(1000, 1030), size=128, max_steps=30
                 c_crit.append(float((crit * det).sum()) / float(crit.sum()))
         rets.append(ret)
         pens.append(p_sum / core.t)
-        covs.append(float(np.mean(c_obs)) if c_obs else float("nan"))
-        covs_crit.append(float(np.mean(c_crit)) if c_crit else float("nan"))
+        covs.append(c_sum / core.t)
+        fcovs.append(float(np.mean(c_obs)) if c_obs else float("nan"))
+        fcovs_crit.append(float(np.mean(c_crit)) if c_crit else float("nan"))
         fire_share.append(len(c_obs) / core.t)
         for why in core.lost_reason:
             if why:
                 lost[why] += 1
         alt += core.alt_counts
-    cv, cc = np.array(covs), np.array(covs_crit)
+    n = len(seeds)
+    cv, cc = np.array(fcovs), np.array(fcovs_crit)
     ok = ~np.isnan(cv)                                      # episodes with at least one burning step
     nan = float("nan")
+    ci = lambda v: float(1.96 * np.std(v, ddof=1) / np.sqrt(n)) if n > 1 else 0.0
     return {
-        "return": float(np.mean(rets)),
+        "return": float(np.mean(rets)),          # shaped reward (depends on the reward version!)
         "return_std": float(np.std(rets)),
-        "staleness": float(np.mean(pens)),   # criticality-weighted staleness, lower is better
-        "lost_heat_per_ep": lost["heat"] / len(seeds),
-        "lost_battery_per_ep": lost["battery"] / len(seeds),
+        "staleness": float(np.mean(pens)),       # criticality-weighted staleness, lower is better
+        "staleness_ci95": ci(pens),
+        "staleness_eps": [float(v) for v in pens],
+        "coverage": float(np.mean(covs)),        # criticality-weighted freshness, higher is better
+        "seeds": seeds,
+        "lost_heat_per_ep": lost["heat"] / n,
+        "lost_battery_per_ep": lost["battery"] / n,
         "alt_share": (alt / max(alt.sum(), 1)).round(2).tolist(),
         "fire_cov": float(cv[ok].mean()) if ok.any() else nan,
         "fire_cov_std": float(cv[ok].std()) if ok.any() else nan,

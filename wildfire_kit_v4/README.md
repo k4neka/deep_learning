@@ -1,3 +1,43 @@
+
+## B6 — Patrol Reward (R_P)
+
+### 1. Changes Compared to Previous Experiments
+
+The goal of the project is a drone that does not only find the fire and hover over it, but patrols along the fire front (moves up and down along it), so that firefighters always have fresh information. A closer look at B5 showed that its better fire coverage came mostly from flying at the highest altitude (altitude 2: widest view, lowest quality) for about 98 % of the time after the first detection, which keeps most of the fire in view without patrolling it. B6 tests whether a new reward term that pays only for fresh, good-quality looks changes this.
+
+B6 is built on B4 (not on B5) and differs from it in a single training change: a new reward component R_P with weight 5 (`--rp-weight 5`). Everything else is identical to B4: 500k requested steps (540,672 actual), ent_coef 0.005, re_weight 20, rc_weight 1, loss weight 5, seed 42, 16 environments, Rothermel fire model. Evaluation still uses the old reward weights, so returns are comparable with B1–B5.
+
+### 2. Code Changes
+
+- **R_P (`env.py`, `train_ppo.py`):** R_P = sum(crit · max(0, fresh − 0.3)) / (sum(crit) + 1), i.e. it rewards only information fresher than 0.3, which looks from altitude 2 (quality 0.3) cannot give. The default weight is 0, so B4 and B5 remain reproducible. A first formula (age × view quality) was measured and rejected because it was almost proportional to R_C (R_C/R_P ≈ 27–38) and B5 reached 85 % of the greedy baseline's value. With the final formula the measured R_P per step is 0.0267 for greedy, 0.0071 for B4, 0.0017 for random, 0.0009 for B5 and 0 for lawnmower.
+- **Merged code:** `train_ppo.py` now contains the options developed in parallel (reward presets, `--loss-weight`, macro actions) together with `--rc-weight` and `--rp-weight`. A short test run of the merged code reproduced the first training table of B5 (same seed).
+- **Evaluation (all local, no credits):** `diag_ppo.py`, `diag_baselines.py` and `eval_goal.py` / `eval_goal_v2.py` / `eval_goal_v3.py`. Metrics are computed on 6 maps × 20 episodes (medium, seeds 5000–5019) for the steps after the first detection: fire_age and front_age (age of the information on burning / front cells), fire_seen and front_seen, front_view, good_seen and goodf_seen (looks from altitude 0 and 1 only), share of time per altitude, rev_gap (steps between two looks at the same front cell), near_share (share of steps within 3 cells of the front) and move_near (distance moved per step near the front).
+
+### 3. Results
+
+All results come from a single training seed (42). Policy columns are the deterministic policy, 120 evaluation episodes, steps after the first detection (return and drone losses: whole episode).
+
+| | B4 | B5 | B6 | greedy |
+|---|---|---|---|---|
+| return | 5.26 ± 0.50 | 1.47 ± 0.34 | 2.61 ± 0.42 | 11.49 ± 0.76 |
+| fires detected (of 120) | 97 | 93 | 101 | 117 |
+| good front view (goodf_seen) | 0.03 | 0.00 | 0.02 | 0.10 |
+| altitude 0 / 1 / 2 | 0.04 / 0.48 / 0.48 | 0.00 / 0.02 / 0.98 | 0.12 / 0.12 / 0.76 | 0.00 / 0.98 / 0.02 |
+| near front (near_share) | 0.25 | 0.58 | 0.53 | 0.83 |
+| movement near front (cells/step) | 1.88 | 0.83 | 1.15 | 0.80 |
+| drone losses, deterministic / stochastic (of 120) | 2 / 15 | 0 / 21 | 5 / 51 | 0 / 0 |
+
+Paired comparison B6 − B4 (same episodes, difference ± 2 SE): return −2.66 ± 1.28 (significant); goodf_seen 0.00 ± 0.01 (no difference); share of time at altitude 2 +0.26 ± 0.09 (significant); movement near the front −0.75 ± 0.10 (significant). The number of detected fires is within noise. The stochastic policy lost the drone in 43 % of the episodes (B4: 12.5 %, difference above the threshold). In the final evaluation on unseen maps the deterministic policy spends 18 % of the time at altitude 0.
+
+### 4. Conclusion and Future Work
+
+B6 did **not** improve over B4: the return is lower, the share of fresh good-quality looks at the front did not increase, the drone still spends most of the time at altitude 2, and the stochastic policy loses the drone to heat much more often. Fire detection is unchanged within noise. Patrolling along the front was not achieved. Possible explanations (not verified): altitude 2 is a local optimum because it keeps almost all of the fire in view, and R_P rewards the state of freshness rather than going away and coming back, so it can be collected by staying near the fire or by descending to the dangerous altitude 0. The mechanism of the increased losses was not measured.
+
+**Next steps:**
+- Compare with the proof-of-concept environment developed in parallel (branch `exp/macro`) and transfer ideas that fit this simulator: macro actions (sector × altitude), a reward for refreshing stale cells when the drone returns to them, and a penalty for forgetting parts of the fire.
+- Change one thing at a time and confirm only promising variants with additional seeds (43, 44).
+- Evaluate with metrics that are not equal to the training reward (altitude shares, fresh looks from altitude 0/1, revisit gaps) together with return, detection and drone losses.
+
 ## B5 - increased RC reward
 
 B5 vs. B4. B5 differs from B4 in a single change: the training weight of the R_C reward term (freshness of information on the critical parts of the fire) is 5 instead of 1 (--rc-weight 5). Everything else is identical: 500k steps, ent_coef 0.005, re_weight 20, seed 42. Evaluation still uses the old reward weights, so returns are comparable with B1–B4. Fire coverage improved: fire_cov for the deterministic policy is 0.059 on training maps (B4: 0.020) and 0.046 on unseen maps (B4: 0.014), with similar gains for the stochastic policy. All of these differences exceed the statistical threshold and reach the level of the greedy baseline. On the other metrics there is no improvement: the share of detected fires (93/120 and 107/120 vs. 97/120 and 100/120) and the censored detection latency are within noise, while the return and the post-detection return are significantly lower for the deterministic policy (ret_post 1.19 vs. 4.98). A possible explanation is that the policy now spends more effort staying on the fire than covering the map, but the reward components were not measured separately. Results come from a single seed (42), so marginal differences are only indicative.
