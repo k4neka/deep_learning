@@ -1,4 +1,53 @@
+### B7: Forgotten-fire penalty (R_F)
 
+**Idea.** Inspired by the `forget` term in the classmate's PoC environment. The
+agent is penalised for burning cells that have not been seen recently from a
+low altitude. The aim is to make the policy revisit and patrol the fire front
+instead of hovering at altitude 2, where the whole fire is always visible.
+
+**Reward definition.** B7 uses the B4 reward (R_E weight 20) plus one extra
+term, per step:
+
+    stale_c = clip(1 - (fresh_c - 0.3) / 0.3, 0, 1)      for each burning cell c
+    R_F     = mean over burning cells of stale_c
+    r_t     = r_t(B4) - F * R_F                            with F = 5 (--forget-weight 5)
+
+- `fresh_c`  is the freshness of cell c. A look sets it to the quality of the
+  view (altitude 0/1/2 -> 1.0/0.6/0.3, `QUALITY` in env.py) and it then decays
+  by 1/60 per step (`age_cap` = 60) until the cell is looked at again.: it decays with the time since the cell
+  was last observed and is scaled by the view quality, which depends on
+  altitude. Altitude 2 has quality 0.3.
+-  A view from altitude 0 or 1 gives `stale = 0` for the observed cells. It
+  rises back to 1 after ~18 steps (fresh falls from 0.6 to 0.3) unless the
+  cells are looked at again. A view from altitude 2 never lowers the penalty
+  (`stale = 1`), since fresh never exceeds 0.3 there.
+- R_F is averaged over all burning cells (not only the front, not the maximum).
+
+**Training change.** Passing `--forget-weight > 0` automatically sets
+`end_on_loss = 0` in training (train_ppo.py, line 208) unless
+`--train-end-on-loss` is given. In B7 training episodes therefore continue
+after the drone is lost, while evaluation still ends the episode on loss (as
+for B1-B6). B7 is thus *not* a clean single-change ablation against B4: it
+combines the R_F term and the disabled end-on-loss.
+
+**Evaluation.** Unchanged: old reward weights (E=2, D=3, C=1, FP=0.5, FN=0.5,
+loss=5) so the return stays comparable with B1-B6, and `eval_goal_v3.py`
+(6 maps x 20 episodes, medium, seeds 5000-5019). Single seed (42), so
+differences are only reported when they exceed 2*sqrt(SE1^2 + SE2^2).
+
+| policy | return | detected | alt0/1/2 | goodf_seen | near_share | move_near | rev_gap | losses |
+|---|---|---|---|---|---|---|---|---|
+| B4_det | 5.26 +- 0.50 | 97 | 0.04/0.48/0.48 | 0.03 | 0.25 | 1.88 | 27.0 +- 2.3 | 2 |
+| B7_det | TODO | | | | | | | |
+| B7_stoch | TODO | | | | | | | |
+
+**Conclusion.** TODO (improved over B4: yes / no / no difference within noise).
+
+**Caveats.** The weight F = 5 was not tuned. By a code-based estimate (not a
+measurement) R_F is about 1 per step until the first low-altitude view, which
+would make it much larger than the other reward terms. This is why the next
+step is to measure R_F per step for B4, B7 and greedy before choosing the
+weight for B8.
 ## B6 — Patrol Reward (R_P)
 
 ### 1. Changes Compared to Previous Experiments

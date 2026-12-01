@@ -42,7 +42,8 @@ BASE_RADIUS = 2                    # cells around the base where drones recharge
 # ---- reward v6 (coverage level / explore / detect - penalties) ----------------------------------
 # All positive terms and both error terms are fractions in [0, 1] of their own natural mass
 # (map K-mass or fire mass), so they live on one scale. C = 1 because R_C is the evaluation metric.
-REWARD_W = dict(E=2.0, D=3.0, C=1.0, FP=0.5, FN=0.5, loss=5.0, stag=0.0, P=0.0)
+REWARD_W = dict(E=2.0, D=3.0, C=1.0, FP=0.5, FN=0.5, loss=5.0, stag=0.0, P=0.0,
+                F=0.0, end_on_loss=1.0)      # F = forgotten-fire cost (B7); end_on_loss 0 = training episode goes on after a loss
 REVISIT_T = 30                     # no longer used by the reward (kept so old imports do not break)
 A_MIN_FRAC = 0.01                  # floor of the shared denominator Z_t (fraction of sum K_c)
 MONITOR_MIN_GAIN = 0.1             # min quality gain dQ = max(0, Q_sensor - Q^-) that counts as useful progress
@@ -283,6 +284,16 @@ class SwarmCore:
         A drone parked at high altitude keeps fresh at QUALITY[2] and earns 0; sharp low looks have to be renewed."""
         return float((crit * np.maximum(0.0, self.fresh - QUALITY[2])).sum() / (crit.sum() + 1.0))
 
+    def _forgotten(self):
+        """R_F (B7): mean 'forgottenness' of the cells that burn NOW. stale = clip(1 - (fresh - QUALITY[2]) / (QUALITY[1] - QUALITY[2]), 0, 1):
+        0 after a look from altitude 0/1 (fresh >= 0.6), 1 when fresh <= 0.3, i.e. never found, only seen from altitude 2
+        (a high look never gets above 0.3) or not seen well for ~18 steps. Used as a cost (reward -= F * R_F)."""
+        burning = self._F > 0
+        if not burning.any():
+            return 0.0
+        stale = np.clip(1.0 - (self.fresh[burning] - QUALITY[2]) / (QUALITY[1] - QUALITY[2]), 0.0, 1.0)   # only good looks count
+        return float(stale.mean())
+
     def _end_stats(self):
         """Reward components of the step (group level) and update the 'already detected' memory."""
         st, K, F = self._st, self._K, self._F
@@ -298,6 +309,7 @@ class SwarmCore:
             R_D=float((K * F * (det & ~prev)).sum() / (z + EPS)),
             R_C=cov,
             R_P=self._patrol(crit, q),
+            R_F=self._forgotten(),
             P_FP=st["fp"] / (k_sum + EPS),
             P_FN=st["fn"] / (z + EPS))
         self.detected_ever |= det
@@ -377,12 +389,13 @@ class SwarmCore:
         reward = (rw["E"] * comp["R_E"] + rw["D"] * comp["R_D"] + rw["C"] * comp["R_C"]
                   - rw["FP"] * comp["P_FP"] - rw["FN"] * comp["P_FN"]
                   - rw["loss"] * lost_now - rw["stag"] * stag
-                  + rw["P"] * comp["R_P"])
+                  + rw["P"] * comp["R_P"]
+                  - rw["F"] * comp["R_F"])
         crit = self.criticality()
         penalty = float((crit * self.staleness()).sum() / (crit.sum() + 1.0))
         coverage = comp["R_C"]
         self._record()
-        done = self.t >= self.max_steps or not self.alive.any()
+        done = self.t >= self.max_steps or (rw["end_on_loss"] > 0 and not self.alive.any())
         return reward, done, {"penalty": penalty, "coverage": coverage, "lost": lost_now,
                               "stagnation": stag, **comp}
 

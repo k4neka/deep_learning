@@ -159,6 +159,12 @@ def main():
     ap.add_argument("--rp-weight", type=float, default=0.0,
                     help="reward weight of R_P (patrol: re-looking at fire cells unseen for REVISIT_T steps) in "
                          "TRAINING only; 0 = off (B1-B5). Only used with --reward-preset v6")
+    ap.add_argument("--forget-weight", type=float, default=0.0,
+                    help="weight of R_F (forgotten-fire cost: mean over burning cells of 1 - (fresh - 0.3) / 0.3, clipped; only looks from altitude 0/1 lower it) "
+                         "in TRAINING only; 0 = off (B1-B6). With it > 0 the training episode does not end at the loss of "
+                         "the drone unless --train-end-on-loss is given")
+    ap.add_argument("--train-end-on-loss", action="store_true",
+                    help="with --forget-weight > 0: still end the TRAINING episode when the drone is lost")
     ap.add_argument("--loss-weight", type=float, default=5.0,
                     help="penalty per lost drone (heat / battery). Default 5 = reward of B4 and B5; "
                          "0 = removed (classmate's runs since 13/11). With one drone a loss still ends the episode.")
@@ -198,6 +204,8 @@ def main():
         reward_w["C"] = args.rc_weight
         reward_w["P"] = args.rp_weight
     reward_w["loss"] = args.loss_weight
+    reward_w["F"] = args.forget_weight
+    reward_w["end_on_loss"] = 0.0 if (args.forget_weight > 0 and not args.train_end_on_loss) else 1.0
     os.makedirs(args.out, exist_ok=True)
     # Use only the cores Slurm gave this job (os.cpu_count() would report the whole node)
     cores = len(os.sched_getaffinity(0))
