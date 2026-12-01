@@ -1,69 +1,119 @@
 ## B8 — Macro Actions and Forgotten-Fire Penalty
-
+doesnt work good just stands on one point always!
 ### 1. Objective
 
-B8 investigates whether replacing primitive drone actions with higher-level macro actions improves wildfire monitoring behaviour.
-
-Instead of selecting an individual movement or altitude action at every step, the policy selects a target sector and an altitude. A low-level controller then moves the drone towards the selected sector.
-
-The experiment also examines whether combining macro actions with the forgotten-fire penalty introduced in B7 improves the policy's ability to revisit and monitor the fire front.
+B8 tests whether replacing primitive drone actions with higher-level macro actions improves wildfire monitoring, and whether combining macro actions with the B7 forgotten-fire penalty (R_F) makes the drone revisit and patrol the fire front. The project goal is a drone that circles the fire and moves up and down along the front, so that firefighters always have fresh information, instead of finding the fire and hovering over it.
 
 ### 2. Macro Action Design
 
-The action space consists of:
+The policy no longer chooses N/S/E/W/up/down/hover. It chooses
 
-- **Target sector:** the map is divided into an 8 × 8 grid.
-- **Target altitude:** one of three altitude levels (0, 1 or 2).
+- a **target sector** on an 8 × 8 grid, and
+- one of **three altitudes** (0, 1, 2),
 
-This results in 192 possible macro actions (8 × 8 × 3).
+i.e. 8 × 8 × 3 = 192 macro actions. A simple controller (`macro.py`) first climbs/descends to the chosen altitude and then flies towards the sector centre (`step_towards`, around no-fly zones). A macro action ends after at most 8 low-level steps, or earlier when the drone is within 2 cells of the sector centre (if it is already there, it hovers for one step). The macro reward is the sum of the low-level rewards. Observation, simulator, sensing, battery safety layer and reward terms are unchanged. `--steps` counts **low-level** simulator steps, so runs are comparable in simulator time (but not in the number of PPO samples, see 4.1).
 
-Each macro action is executed for up to 8 low-level simulation steps. The low-level controller handles the movement towards the selected sector and the corresponding altitude adjustment.
-
-The macro environment retains the existing observation structure and wildfire simulation.
+In macro mode `train_ppo.py` uses different PPO defaults than B1–B7: `n_steps` 128 (was 512), minibatch 512 (was 1024), `gamma` 0.95 (was 0.98). B8 therefore differs from B4 in more than the action space.
 
 ### 3. Experimental Setup
 
-B8 consists of two experiments:
+| Setting | B8a | B8b | B8a-2M |
+|---|---|---|---|
+| Action mode | macro (8 × 8, horizon 8) | macro (8 × 8, horizon 8) | macro (8 × 8, horizon 8) |
+| R_E weight | 20 | 20 | 20 |
+| R_C weight | 1 | 1 | 1 |
+| Forgotten-fire penalty F | 0 | 5 | 0 |
+| End training episode on drone loss | yes | **no** (automatic) | yes |
+| Requested training steps | 500,000 | 500,000 | 2,000,000 |
+| Actual low-level steps | 509,814 | 504,783 | 2,012,241 |
+| Macro decisions (PPO samples) | 65,536 | 67,584 | 258,048 |
+| Training speed | 948 FPS | 1039 FPS | 1071 FPS |
 
-| Setting | B8a | B8b |
-|---|---|---|
-| Action mode | Macro | Macro |
-| Macro grid | 8 × 8 | 8 × 8 |
-| Macro horizon | 8 | 8 |
-| Exploration reward (R_E) | 20 | 20 |
-| Coverage reward (R_C) | 1 | 1 |
-| Forgotten-fire penalty (R_F) | 0 | 5 |
-| Entropy coefficient | 0.005 | 0.005 |
-| Requested training steps | 500,000 | 500,000 |
-| Random seed | 42 | 42 |
-| Parallel environments | 16 | 16 |
-| Fire model | Rothermel | Rothermel |
+Common to all: seed 42, 16 environments, CPU, Rothermel fire model, `ent_coef` 0.005, loss weight 5, training maps rolling_hills / mountain_valley / dense_forest / farmland (easy and medium), held-out maps lake_shore / urban_interface, medium difficulty for evaluation, 20 evaluation episodes per split. B8a-2M is B8a with a four times larger step budget (one change).
 
-B8a investigates the effect of macro actions without the forgotten-fire penalty.
+**Confound.** Passing `--forget-weight > 0` sets `end_on_loss = 0` in training (`train_ppo.py`, line 208) unless `--train-end-on-loss` is given. The `train_end_on_loss` value stored in `results.json` is only the command-line flag (false in both runs), not the resolved value; the training log confirms `end_on_loss: 0.0` for B8b and `1.0` for B8a. So B8a vs. B8b changes two things at once: the R_F term and the end-of-episode behaviour on drone loss (evaluation ends the episode on loss in both).
 
-B8b combines macro actions with the B7 forgotten-fire penalty (`--forget-weight 5`). As in B7, enabling this penalty also disables episode termination on drone loss during training, unless explicitly overridden. Therefore, the comparison between B8a and B8b includes both the additional reward term and this training behaviour change.
+### 4. Results
 
-Both experiments use the same training maps, held-out maps, difficulty settings and evaluation configuration.
+All results come from a **single training seed (42)**. A difference is called significant only if it exceeds 2·√(SE₁² + SE₂²).
 
-### 4. Evaluation
+#### 4.1 Training logs
 
-Both policies are evaluated using deterministic and stochastic action selection.
+- B8a (500k): the mean training episode reward rose from ~10 to ~16 and was still rising slowly at the end. B8a-2M: it rose to ~18 within ~110k macro decisions (~0.9M low-level steps) and then stayed flat (17–21) until the end, so a larger budget alone did not keep improving the training reward.
+- B8b: the mean training episode reward stayed at about −1.46 × 10³ for the whole run. With F = 5 and 300 steps this is consistent with R_F ≈ 1 for almost the whole episode (rough estimate from the log, not a direct measurement), which makes the penalty large and nearly constant.
+- Macro mode calls `learn()` once per rollout, so the SB3 `train/` block (entropy, explained variance) is not in the logs. The policy entropy was therefore not measured.
 
-The evaluation includes the training maps and previously unseen maps, with 20 episodes per map split. The comparison includes the existing baseline policies (random, lawnmower and greedy) and the PPO policies.
+#### 4.2 Final evaluation (`results.json`, 20 episodes per split, medium)
 
-The evaluation focuses on:
+| Policy | Return, train maps | Return, unseen maps | Staleness (train / unseen) | Heat losses per episode (train / unseen) | Altitude share 0/1/2 (train) |
+|---|---|---|---|---|---|
+| B8a, deterministic | −1.26 ± 0.65 | 0.69 ± 0.43 | 0.977 / 0.979 | 0 / 0 | 0 / 0 / 1.00 |
+| B8a, stochastic | 5.28 ± 1.27 | 5.26 ± 1.13 | 0.966 / 0.964 | 0.20 / 0.20 | 0.05 / 0.34 / 0.61 |
+| B8b, deterministic | 4.09 ± 1.26 | 4.13 ± 1.09 | 0.979 / 0.983 | 0 / 0 | 0 / 1.00 / 0 |
+| B8b, stochastic | 6.24 ± 1.38 | 4.54 ± 1.10 | 0.969 / 0.967 | 0.15 / 0.30 | 0.06 / 0.81 / 0.14 |
+| B8a-2M, deterministic | 0.84 ± 0.31 | 1.19 ± 0.43 | 0.983 / 0.984 | 0 / 0 | 0 / 0 / 1.00 |
+| B8a-2M, stochastic | 7.60 ± 0.72 | 7.32 ± 1.41 | 0.961 / 0.967 | 0 / 0 | 0 / 0.34 / 0.65 |
+| random | 2.20 ± 1.55 | 1.62 ± 0.90 | 0.981 / 0.986 | 0.20 / 0.25 | 0.34 / 0.33 / 0.33 |
+| lawnmower | 5.84 ± 0.33 | 6.07 ± 0.42 | 0.972 / 0.970 | 0 / 0 | 0 / 0 / 1.00 |
+| greedy | 13.01 ± 2.06 | 12.39 ± 1.82 | 0.949 / 0.953 | 0 / 0 | 0 / 0.82 / 0.18 |
 
-- Episode return and criticality-weighted information staleness.
-- Fire detection and fire coverage.
-- Criticality-weighted fire coverage.
-- Drone losses caused by heat or battery depletion.
-- Altitude distribution and monitoring behaviour.
+Measured observations:
+- Greedy is significantly better than every B8 policy (deterministic and stochastic, train and unseen maps) in return.
+- B8a deterministic is significantly below the lawnmower. B8b deterministic and the stochastic policies of B8a and B8b are within noise of the lawnmower; B8a-2M stochastic is slightly above it on the training maps (+1.76, threshold 1.58) and within noise on unseen maps.
+- B8b − B8a: deterministic return +5.35 (threshold 2.83, train) and +3.43 (threshold 2.34, unseen); stochastic return and staleness are within noise.
+- B8a-2M − B8a (500k): only the deterministic return on the training maps is above the threshold (+2.10, threshold 1.44); the other three returns, the staleness values and the loss counts (0 vs. 4 episodes with a loss out of 20, stochastic) are within noise or too small to conclude.
+- The deterministic policy was constant during training: B8a stayed at altitude 2 with the same return (0.42) at four checkpoints (B8a-2M: altitude 2 at all six checkpoints, return 0.24 at four of them); B8b settled on altitude 1 (return 1.38) from ~37k decisions. Checkpoint curves use only 5 episodes.
+- The cross-simulator numbers in `results.json` use all six map types, so they differ from the train-map numbers (e.g. B8b deterministic 6.87 vs. 4.09); this is not a reproducibility problem.
 
-### 5. Results and Conclusion
+#### 4.3 Goal-aligned diagnostics (`eval_goal_v4.py`)
 
-Results: pending.
+Metrics computed after the first detection, 6 maps × 20 episodes (seeds 5000–5019), medium, Rothermel; return, hover and losses cover the whole episode. B8a-2M was **not** evaluated with this script. Values for B4 and greedy come from the same 120 episodes.
 
-The purpose of B8 is to determine whether higher-level macro actions provide a more effective control strategy for wildfire monitoring, and whether combining them with the forgotten-fire penalty improves monitoring behaviour.
+| Policy | Return | Fires detected (of 120) | Hover share | Altitude 0/1/2 | goodf_seen | near_share | move_near | rev_gap | Losses (of 120) |
+|---|---|---|---|---|---|---|---|---|---|
+| B4, deterministic | 5.26 ± 0.50 | 97 | 0.00 | 0.04 / 0.48 / 0.48 | 0.03 | 0.25 | 1.88 | 27.0 ± 2.3 | 2 |
+| B4, stochastic | 4.53 ± 0.50 | 100 | 0.06 | 0.09 / 0.35 / 0.56 | 0.03 | 0.26 | 1.50 | 20.2 ± 2.0 | 15 |
+| B8a, deterministic | −0.08 ± 0.22 | 78 | 0.89 | 0 / 0 / 1.00 | 0.00 | 0.26 | 0.15 | n/a (no returns) | 0 |
+| B8a, stochastic | 5.28 ± 0.42 | 118 | 0.00 | 0.05 / 0.32 / 0.64 | 0.03 | 0.22 | 1.83 | 45.2 ± 3.3 | 20 |
+| B8b, deterministic | 2.56 ± 0.39 | 74 | 0.88 | 0 / 1.00 / 0 | 0.03 | 0.32 | 0.33 | n/a (no returns) | 0 |
+| B8b, stochastic | 4.71 ± 0.52 | 113 | 0.05 | 0.06 / 0.80 / 0.14 | 0.04 | 0.22 | 1.76 | 29.4 ± 2.9 | 20 |
+| greedy | 11.49 ± 0.76 | 117 | 0.38 | 0 / 0.98 / 0.02 | 0.10 | 0.83 | 0.80 | 31.3 ± 1.9 | 0 |
+
+(goodf_seen = share of front cells seen from altitude 0/1 within the last 10 steps; near_share = share of steps within 3 cells of the front; move_near = cells moved per step near the front; rev_gap = steps between two good looks at the same front cell.)
+
+Paired differences (same episodes, difference ± 2 SE, * = above threshold):
+
+- **B8a − B4, deterministic:** return −5.35 ± 1.06*, goodf_seen −0.03*, hover +0.89*, move_near −1.76*, fires detected 78 vs. 97.
+- **B8a − B4, stochastic:** return +0.75 ± 1.24 (noise), goodf_seen −0.01 (noise), near_share −0.04 (noise), rev_gap +27.7 ± 8.3* (worse), rev_frac −0.33*, fires detected 118 vs. 100.
+- **B8b − B8a, deterministic:** return +2.64 ± 0.90*, goodf_seen +0.03*, but both policies hover ~88 % of the time and have no revisits.
+- **B8b − B8a, stochastic:** return −0.57 ± 1.02 (noise); better rev_gap (−17.6 ± 8.9*) and rev_frac (+0.21*), higher altitude-1 share (+0.49*); worse fire_age (+3.8*) and front_view (−0.17*); near_share and move_near unchanged.
+- The paired B8b − B4 comparison was not computed.
+
+### 5. Interpretation (not verified)
+
+- The deterministic B8 policies are essentially stationary: the drone flies to one sector and hovers (hover 0.88–0.89, no revisits). Likely cause: the policy collapsed to one (almost state-independent) macro action; the entropy was not logged, so this is not confirmed. A four times larger budget (B8a-2M) did not change it (altitude 2 at every checkpoint).
+- The stochastic macro policies are good explorers (113–118 of 120 fires detected, close to greedy; B4 100), possibly simply because random sector choices cover the map. They do not patrol: goodf_seen is unchanged, the drone is near the front 22 % of the time (greedy 83 %), and revisits are rarer or equally rare.
+- In B8b the penalty R_F can only be reduced by looks from altitude 0 or 1, and altitude 1 is the cheapest way to get them; the settling on altitude 1 (deterministic) and the higher altitude-1 share (stochastic) are consistent with this, and do not show that the drone returns to the front. R_F was probably close to 1 almost all the time, so it gives little signal about good vs. bad behaviour (estimate from the log, not measured).
+- The increase in `ep_len_mean` of B8b at the end of training (38 → 51 macro decisions) may mean more hovering, but this was not measured.
+
+### 6. Conclusion
+
+**Improved over B4: no.** Macro actions with this configuration did not produce patrolling:
+
+- The deterministic policies are worse than B4 (return, detection) and stationary.
+- The stochastic policies detect more fires, but return and losses are within noise of B4, goodf_seen is the same and revisits are slower.
+- The B8a vs. B8b comparison does not show a patrol effect either: B8b changes the altitude share and the revisit statistics of the stochastic policy, but near_share and move_near stay the same.
+- The decision criterion of the project (higher goodf_seen and/or more movement along the front without more altitude 2, with return, detection and losses not worse) is not met by any B8 policy.
+
+### 7. Caveats
+
+- Single seed (42); no confirmation with seeds 43 and 44.
+- B8a vs. B8b is not a clean ablation (R_F and end-on-loss change together), and B8 differs from B4 in `n_steps`, minibatch and `gamma` as well as in the action space.
+- `results.json` (20 episodes, random maps from the split) and `eval_goal_v4` (120 episodes, one map each) are different evaluations; returns are not directly comparable between them.
+- The `n_vrnitev` counts in the diagnostics count cells, not independent events.
+- Policy entropy was not measured (macro-mode logs lack the `train/` block); the collapse hypothesis is not confirmed.
+- B8a-2M was not evaluated with the patrol metrics (`eval_goal_v4`).
+- Return is not a measure of patrolling; always read it together with altitude shares, detection, losses and the patrol metrics.
 
 ### B7: Forgotten-fire penalty (R_F)
 
