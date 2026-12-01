@@ -3,6 +3,7 @@ Video of one mission: Strategy A with altitude and the confidence map (v5 "conf"
 Run from wildfire_kit_v4:
     python render_poc_v5.py runs/v5_conf_s0_fe1/model.zip --seed 5017 --fire-every 1 --out conf_5017.mp4
     python render_poc_v5.py runs/v6_wind_s0_fe1/model.zip --wind --seed 5017 --fire-every 1 --out wind_5017.mp4
+    python render_poc_v5.py runs/big_confwind_s0_fe1/model.zip --size 128 --wind --out big_5017.mp4
 Also writes PNG frames of steps 100, 200 and the last one next to the video. Needs ffmpeg.
 Panels: PPO on the real map (fire, burnt, its fire map as a black outline, its view; the view grows with altitude),
 the confidence map of PPO (blue = sure there is no fire, red = sure there is fire, dashed = real fire), greedy,
@@ -30,6 +31,8 @@ ap.add_argument("model")
 ap.add_argument("--seed", type=int, default=5017, help="mission (the final evaluation uses 5000-5029)")
 ap.add_argument("--fire-every", type=float, default=1.0)
 ap.add_argument("--wind", action="store_true", help="strong wind (v6); the wind channels are used if the model has them")
+ap.add_argument("--size", type=int, default=64, help="map size (128 for the big-map models)")
+ap.add_argument("--max-steps", type=int, default=None, help="mission length (default 300 on 64, 600 on 128)")
 ap.add_argument("--maps", default="rolling_hills,mountain_valley,dense_forest,farmland")
 ap.add_argument("--out", default="poc_v5.mp4")
 ap.add_argument("--title", default=None)
@@ -50,7 +53,7 @@ assert n_ch in (11, 13), f"expects a v5 conf / v6 model (11 or 13 input channels
 pols = [("PPO (Strategy A, confidence map)", train_poc.PPOPolicy(model, True)), ("Greedy (fixed medium altitude)", Greedy())]
 cols = ["#00b4d8", "#2ca02c"]
 TRAIL = 40
-kw = dict(size=64, fire_every=FE, new_rate=0.01, map_types=args.maps, weights=W, altitude=True, conf_channel=True,
+kw = dict(size=args.size, max_steps=args.max_steps or (300 if args.size == 64 else 600), fire_every=FE, new_rate=0.01, map_types=args.maps, weights=W, altitude=True, conf_channel=True,
           wind=args.wind, wind_obs=wind_obs)
 
 runs = []
@@ -67,7 +70,7 @@ for name, pol in pols:
                        m=c.metrics(), wind=(c.world.wind_dir, c.world.wind_speed, c.world.wind_text()[0])))
     runs.append(dict(name=name, fr=fr, iou=np.array(iou), world=c.world))
 
-T = len(runs[0]['fr']); n = 64
+T = len(runs[0]['fr']); n = args.size
 fig = plt.figure(figsize=(15, 9.6), dpi=85)
 gs = fig.add_gridspec(2, 3, height_ratios=[1.45, 1], left=0.03, right=0.985, top=0.855, bottom=0.12, wspace=0.12, hspace=0.32)
 fig.suptitle(TITLE, fontsize=14, fontweight="bold")
@@ -158,8 +161,8 @@ with writer.saving(fig, OUT, dpi=85):
                 if a.get('arrow') is not None:
                     a['arrow'].remove()
                 ang, spd = f['wind'][0], f['wind'][1]
-                L = 4 + 8 * spd
-                x0, y0 = 8 - 0.5 * L * np.cos(ang), 8 - 0.5 * L * np.sin(ang)
+                L, c0 = (4 + 8 * spd) * n / 64, 8 * n / 64
+                x0, y0 = c0 - 0.5 * L * np.cos(ang), c0 - 0.5 * L * np.sin(ang)
                 a['arrow'] = a['ax'].annotate("", xy=(x0 + L * np.cos(ang), y0 + L * np.sin(ang)), xytext=(x0, y0),
                                               arrowprops=dict(arrowstyle="-|>", color="white", lw=3,
                                                               mutation_scale=22,

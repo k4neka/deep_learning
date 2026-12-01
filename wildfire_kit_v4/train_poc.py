@@ -23,6 +23,11 @@ Version 6 (1 Dec): v5 + confidence map (--belief --conf-channel) + forgotten-fir
     python train_poc.py --preset v6 --fire-every 4 --out runs/v6_real_fe4                           # no wind
     python train_poc.py --preset v6 --wind --wind-obs --fire-every 4 --out runs/v6_wind_fe4         # wind, observed
     python train_poc.py --preset v6 --wind --fire-every 4 --out runs/v6_windblind_fe4               # wind, not observed
+Bigger maps (1 Dec): 128 x 128, 600 steps, strong wind. A 64 x 64 model can be the starting point (the observation
+    is always 32 x 32); a model without wind channels gets them added with zero weights (--init-from does it), so it
+    starts exactly as the old model and learns to use the wind:
+    python train_poc.py --preset v5 --belief --conf-channel --wind --wind-obs --size 128 --max-steps 600 \
+        --init-from runs/v5_conf_s0_fe1/model.zip --fire-every 2 --out runs/big_confwind_s0_fe2
 Evaluate a saved model only:
     python train_poc.py --steps 0 --init-from runs/poc_fe4/model.zip --fire-every 4 --out runs/poc_fe4_eval
 
@@ -88,6 +93,34 @@ class GotoPPOPolicy:
 def ci(v):
     v = np.asarray(v, dtype=float)
     return float(1.96 * v.std(ddof=1) / np.sqrt(len(v))) if len(v) > 1 else 0.0
+
+
+def _channels(path, device):
+    """Number of input channels of a saved model."""
+    return PPO.load(path, device=device).observation_space.shape[0]
+
+
+def _load_adding_wind(model, path, args):
+    """Copy the weights of a model WITHOUT wind channels into `model` (same options + --wind-obs).
+    Channel layout (poc.py observe): 8 base, [2 altitude], [2 wind], [1 confidence]. The 2 wind inputs of the first
+    convolution start at zero, so the new model behaves exactly like the old one until it learns to use the wind."""
+    old = PPO.load(path, device=args.device)
+    c_old, c_new = old.observation_space.shape[0], model.observation_space.shape[0]
+    if not (args.wind_obs and c_new == c_old + 2):
+        raise SystemExit(f"--init-from {path}: {c_old} input channels, this run has {c_new}; only adding the 2 wind "
+                         f"channels (--wind-obs) is supported")
+    k = 8 + (2 if args.altitude else 0)                      # first wind channel in the new layout
+    src = old.policy.state_dict()
+    dst = model.policy.state_dict()
+    for name, w in src.items():
+        if dst[name].shape == w.shape:
+            dst[name] = w.clone()
+        else:                                                 # first convolution: (out, channels, 3, 3)
+            new = torch.zeros_like(dst[name])
+            new[:, :k] = w[:, :k]
+            new[:, k + 2:] = w[:, k:]
+            dst[name] = new
+    model.policy.load_state_dict(dst)
 
 
 def main():
@@ -193,7 +226,13 @@ def main():
         env = VecNormalize(env, norm_obs=False, norm_reward=True, gamma=args.gamma)
     policy_kwargs = dict(features_extractor_class=SmallCNN, features_extractor_kwargs=dict(features_dim=128),
                          normalize_images=False)
-    if args.init_from:
+    if args.init_from and _channels(args.init_from, args.device) != env.observation_space.shape[0]:
+        model = PPO("CnnPolicy", env, seed=args.seed, verbose=0, device=args.device, n_steps=args.n_steps,
+                    batch_size=args.batch_size, n_epochs=4, gamma=args.gamma, learning_rate=args.lr,
+                    ent_coef=args.ent_coef, clip_range=0.2, policy_kwargs=policy_kwargs)
+        _load_adding_wind(model, args.init_from, args)
+        print(f"starting from {args.init_from} (wind channels added with zero weights)", flush=True)
+    elif args.init_from:
         model = PPO.load(args.init_from, env=env, device=args.device,
                          custom_objects=dict(policy_kwargs=policy_kwargs, learning_rate=args.lr,
                                              ent_coef=args.ent_coef, gamma=args.gamma, n_steps=args.n_steps,
