@@ -18,6 +18,11 @@ Version 5 (v4 w1 + altitude: up/down actions, noisier sensor higher up, heat dam
     python train_poc.py --preset v5 --fire-every 4 --out runs/v5_fe4
     options (30 Nov): --belief (fire on the map only with maximal confidence), --q-med 0.6 --q-high 0.2 (low is worth
     more), --conf-channel (confidence channel in the observation, needed to continue a model with another option)
+Version 6 (1 Dec): v5 + confidence map (--belief --conf-channel) + forgotten-fire cost on the REAL fire (fire not
+    found counts as forgotten, so not finding fire is never rewarded); optional stronger wind:
+    python train_poc.py --preset v6 --fire-every 4 --out runs/v6_real_fe4                           # no wind
+    python train_poc.py --preset v6 --wind --wind-obs --fire-every 4 --out runs/v6_wind_fe4         # wind, observed
+    python train_poc.py --preset v6 --wind --fire-every 4 --out runs/v6_windblind_fe4               # wind, not observed
 Evaluate a saved model only:
     python train_poc.py --steps 0 --init-from runs/poc_fe4/model.zip --fire-every 4 --out runs/poc_fe4_eval
 
@@ -100,11 +105,12 @@ def main():
     ap.add_argument("--new-rate", type=float, default=0.01, help="chance of a new fire per fire step")
     ap.add_argument("--maps", default="rolling_hills,mountain_valley,dense_forest,farmland")
     ap.add_argument("--test-maps", default="lake_shore,urban_interface")
-    ap.add_argument("--preset", choices=["v1", "v3", "v4", "v5"], default="v1",
+    ap.add_argument("--preset", choices=["v1", "v3", "v4", "v5", "v6"], default="v1",
                     help="v1: IoU + corrections + exploration (v2 = v1 with --stale --exp-floor 0.3); "
                          "v3: IoU (0.3) + corrections + age of the refreshed information; "
                          "v4: v3 + reversal penalty 0.1 + cost of forgotten known fire, age reward up to 60 steps; "
-                         "v5: v4 with forget cost 1.0 + altitude (up/down, noisy sensor higher up) + heat damage")
+                         "v5: v4 with forget cost 1.0 + altitude (up/down, noisy sensor higher up) + heat damage; "
+                         "v6: v5 + confidence map + confidence channel + forgotten cost on the real fire")
     ap.add_argument("--w-acc", type=float, default=None)
     ap.add_argument("--w-fix", type=float, default=None)
     ap.add_argument("--w-exp", type=float, default=None)
@@ -117,6 +123,11 @@ def main():
     ap.add_argument("--forget-mode", choices=["mean", "max"], default=None,
                     help="v4: cost of the whole fire map (mean) or of the most forgotten separate fire (max)")
     ap.add_argument("--t-forget", type=float, default=None, help="v4: steps after which known fire counts as forgotten")
+    ap.add_argument("--forget-on", choices=["map", "real"], default=None,
+                    help="forgotten cost over the drone's map (v4/v5) or over the real fire, fire not found = forgotten (v6)")
+    ap.add_argument("--wind", action="store_true", help="v6: stronger wind (medium level: faster downwind spread, "
+                                                         "a wind shift, gusts, spot fires)")
+    ap.add_argument("--wind-obs", action="store_true", help="v6: the drone observes the wind field (2 channels)")
     ap.add_argument("--altitude", action="store_true", help="altitude actions, noisy sensor, heat damage (on in v5)")
     ap.add_argument("--w-dmg", type=float, default=None, help="v5: penalty per unit of heat damage")
     ap.add_argument("--w-loss", type=float, default=None, help="v5: penalty when the drone is lost")
@@ -146,9 +157,12 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     cores = len(os.sched_getaffinity(0))
     torch.set_num_threads(max(1, min(4, cores)))
-    weights = dict(DEFAULT_W, **{"v1": {}, "v3": V3_W, "v4": V4_W, "v5": V5_W}[args.preset])
-    if args.preset == "v5":
+    weights = dict(DEFAULT_W, **{"v1": {}, "v3": V3_W, "v4": V4_W, "v5": V5_W, "v6": V5_W}[args.preset])
+    if args.preset in ("v5", "v6"):
         args.altitude = True
+    if args.preset == "v6":
+        args.belief, args.conf_channel = True, True
+        weights["forget_on"] = "real"
     weights.update(exp_floor=args.exp_floor)
     if args.stale:
         weights["stale"] = 1.0
@@ -156,22 +170,25 @@ def main():
                      ("fire_mult", args.fire_mult), ("t_fire", args.t_fire), ("t_empty", args.t_empty),
                      ("rev", args.w_rev), ("beta", args.beta), ("forget", args.w_forget),
                      ("forget_mode", args.forget_mode), ("t_forget", args.t_forget), ("dmg", args.w_dmg),
-                     ("loss", args.w_loss), ("q_med", args.q_med), ("q_high", args.q_high)]:
+                     ("loss", args.w_loss), ("q_med", args.q_med), ("q_high", args.q_high),
+                     ("forget_on", args.forget_on)]:
         if val is not None:
             weights[key] = val
     if args.belief:
         weights["belief"] = 1.0
     env_kw = dict(size=args.size, max_steps=args.max_steps, fire_every=args.fire_every, new_rate=args.new_rate,
-                  weights=weights, altitude=args.altitude, conf_channel=args.conf_channel)
+                  weights=weights, altitude=args.altitude, conf_channel=args.conf_channel, wind=args.wind,
+                  wind_obs=args.wind_obs)
     metrics = METRICS + (ALT_METRICS if args.altitude else [])
     act_kw = dict(action_mode=args.action_mode, grid=args.grid, horizon=args.horizon)
     print(f"PoC | size {args.size} | fire every {args.fire_every} steps | new fire rate {args.new_rate} | "
+          f"wind {'strong' + (' (observed)' if args.wind_obs else ' (not observed)') if args.wind else 'light'} | "
           f"actions {args.action_mode} | weights {weights} | envs {args.n_envs} x {args.n_steps} | cores {cores}",
           flush=True)
 
     vec_cls = SubprocVecEnv if args.subproc else DummyVecEnv
     env = make_vec_env(PoCEnv, n_envs=args.n_envs, seed=args.seed, vec_env_cls=vec_cls,
-                       env_kwargs=dict(env_kw, map_types=args.maps, **act_kw))
+                       env_kwargs=dict(env_kw, map_types=args.maps, end_on_loss=weights["forget_on"] != "real", **act_kw))
     if args.vecnorm:
         env = VecNormalize(env, norm_obs=False, norm_reward=True, gamma=args.gamma)
     policy_kwargs = dict(features_extractor_class=SmallCNN, features_extractor_kwargs=dict(features_dim=128),
@@ -235,7 +252,9 @@ def main():
              f"ago. Reversals = share of moves that undo the previous move."
              + (" Low / Medium / High = share of steps at each altitude (baselines stay at medium). Damage = heat "
                 "damage taken (1 = a whole drone). Lost = share of missions in which the drone was lost; its map "
-                "then just gets older until the end of the mission." if args.altitude else ""), ""]
+                "then just gets older until the end of the mission." if args.altitude else "")
+             + (f" Strong wind (medium level), {'observed by the drone' if args.wind_obs else 'not observed by the drone'}."
+                if args.wind else ""), ""]
     for split, res in final.items():
         lines += [f"### {split}", "",
                   "| Policy | " + " | ".join(HEADERS[k] for k in metrics) + " |",

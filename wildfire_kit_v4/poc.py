@@ -82,6 +82,22 @@ v5 options (30 Nov 2026), each can be switched on alone or together:
   The observation gets one extra channel with the confidence of the local cells (PoCCore(conf_channel=True)),
   present in every variant so that a model trained with one option can continue training with another.
 
+v6 (1 Dec 2026), two more options on top of the v5 confidence version:
+  FORGOTTEN COST ON THE REAL FIRE (weights["forget_on"] = "real"; default "map" = v4/v5): the cost of forgotten
+      fire is computed over the cells that really burn. A burning cell on the drone's map counts min(1, age / T_FORGET)
+      as before; a burning cell that is NOT on the map (never found, or dropped) counts as fully forgotten (1).
+      Before, the cost only counted fire the drone already knew, so NOT finding fire avoided the cost (with "low is
+      worth more" the drone learned to hover and find almost nothing). Now finding fire always lowers the cost.
+      Only the reward uses the real fire (the simulator knows it); the drone still only observes its own map.
+      With this cost most steps have a negative reward, so ending the episode early would pay: a lost drone no
+      longer ends the training episode (PoCEnv(end_on_loss=False)); the fire goes on and the cost keeps coming,
+      exactly as in the evaluation, so losing the drone is never a way out.
+  WIND (PoCCore(wind=True)): stronger wind, as in the "medium" level of the full environment: speed 0.35-0.7
+      (before 0.2-0.4), one weather front that turns the wind by 45-90 degrees over 20 steps, gusts, and more spot
+      fires thrown downwind of intense fire. The fire runs much faster downwind. With wind_obs=True the drone
+      also observes the wind field (2 channels, 2x pooled over the whole map, 0.5 = no wind), as the drones of the
+      full environment do; with wind_obs=False the same windy fire is flown "blind" (ablation).
+
 Evaluation (metrics(), the same for every policy):
     iou           mean acc over the episode (main metric, higher is better)
     t_first       steps until the first fire is in the drone's map (censored at max_steps)
@@ -115,7 +131,7 @@ MOVES = {N_: (0, -1), S_: (0, 1), E_: (1, 0), W_: (-1, 0), HOVER: (0, 0)}
 DEFAULT_W = dict(acc=1.0, fix=1.0, exp=0.5, beta=3.0, d=10.0, z_min=10.0, exp_floor=0.0, stale=0.0,
                  age=0.0, fire_mult=10.0, t_fire=20.0, t_empty=60.0, rev=0.0,
                  forget=0.0, forget_mode="mean", t_forget=30.0, dmg=0.0, loss=0.0,
-                 belief=0.0, q_med=0.8, q_high=0.4)
+                 belief=0.0, q_med=0.8, q_high=0.4, forget_on="map")
 V3_W = dict(acc=0.3, fix=1.0, exp=0.0, age=1.0, stale=1.0)       # changes on top of DEFAULT_W for preset v3
 V4_W = dict(V3_W, rev=0.1, t_fire=60.0, forget=0.5)               # changes on top of DEFAULT_W for preset v4
 V5_W = dict(V4_W, forget=1.0, dmg=1.0, loss=5.0)                  # v4 w1 + heat damage, for preset v5
@@ -130,6 +146,8 @@ LMAX, T_IN, T_OUT = 8.0, 7.0, 3.0         # confidence map: log-odds cap, enter-
 HEAT = 0.7                                # intensity above which low flight damages the drone
 DMG_RATE = 0.25                           # damage per step = DMG_RATE * intensity (health starts at 1)
 UP, DOWN = 5, 6
+WIND_CFG = dict(wind=(0.35, 0.7), shifts=1, gusts=0.05, spot=0.08)   # v6 wind: "medium" level of world.py
+WIND_MAX = 1.4                            # largest local wind speed in world.py (normalises the wind channels)
 FOCUS_D = 10                              # cells: a new fire farther than this from existing fire is a new focus
 AGE_CAP = 60
 
@@ -142,10 +160,12 @@ def _as_list(x, allowed):
 
 class PoCCore:
     def __init__(self, size=64, max_steps=300, fire_every=4, new_rate=0.01, map_types="all", weights=None,
-                 fire_model="native", altitude=False, end_on_loss=False, conf_channel=False):
+                 fire_model="native", altitude=False, end_on_loss=False, conf_channel=False, wind=False,
+                 wind_obs=False):
         assert size % OBS == 0
         self.altitude, self.end_on_loss, self.conf_channel = altitude, end_on_loss, conf_channel
-        self.n_ch = N_CH + (2 if altitude else 0) + (1 if conf_channel else 0)
+        self.wind, self.wind_obs = wind, wind_obs
+        self.n_ch = N_CH + (2 if altitude else 0) + (2 if wind_obs else 0) + (1 if conf_channel else 0)
         self.n_actions = 7 if altitude else 5
         self.size, self.max_steps, self.fire_every, self.new_rate = size, max_steps, fire_every, new_rate
         self.map_types = _as_list(map_types, MAP_TYPES)
@@ -159,6 +179,8 @@ class PoCCore:
         w.map_type_req = self.map_types[w.rng.integers(len(self.map_types))]
         w.difficulty = "easy"
         w.cfg = dict(DIFFICULTY["easy"], fires=(1, 1), new=self.new_rate, smoke=0.0, nofly=0, battery=None)
+        if self.wind:
+            w.cfg.update(WIND_CFG)
         w.reset()
         self.t = 0
         self.pos = np.array([n // 2, n - 2])                 # x, y: bottom middle
@@ -340,25 +362,46 @@ class PoCCore:
     def _forgotten(self):
         """Cost of the known fire that is being forgotten (also records the forgotten / oldest_fire metrics)."""
         wt = self.w
+        if wt["forget_on"] == "real":
+            self._forgotten_metrics()
+            return self._forgotten_real() if wt["forget"] else 0.0
         if not self.B.any():
             return 0.0
-        def region_ages(B):
-            age = np.minimum(AGE_CAP, self.t - self.last_seen[B]).astype(float)
-            lab, k = label(B, structure=EIGHT)
-            ids = lab[B]
-            return age, np.bincount(ids, weights=age, minlength=k + 1)[1:] / np.maximum(np.bincount(ids, minlength=k + 1)[1:], 1)
-        real = self.B & (self.world.burning | self.world.burnt)  # metrics: map cells that are or were real fire
-        if real.any():
-            a_real, r_real = region_ages(real)
-            self.forgot_sum += float((a_real > wt["t_forget"]).mean())
-            self.oldest_sum += float(r_real.max())
-            self.known_steps += 1
+        self._forgotten_metrics()
         if not wt["forget"]:
             return 0.0
-        age, region_age = region_ages(self.B)                       # the cost uses the whole map
+        age, region_age = self._region_ages(self.B)                 # the cost uses the whole map
         if wt["forget_mode"] == "max":
             return float(min(1.0, region_age.max() / wt["t_forget"]))
         return float(np.minimum(1.0, age / wt["t_forget"]).mean())
+
+    def _region_ages(self, B):
+        age = np.minimum(AGE_CAP, self.t - self.last_seen[B]).astype(float)
+        lab, k = label(B, structure=EIGHT)
+        ids = lab[B]
+        return age, np.bincount(ids, weights=age, minlength=k + 1)[1:] / np.maximum(np.bincount(ids, minlength=k + 1)[1:], 1)
+
+    def _forgotten_metrics(self):
+        """forgotten / oldest_fire metrics: map cells that are or were real fire (the same for every reward)."""
+        real = self.B & (self.world.burning | self.world.burnt)
+        if real.any():
+            a_real, r_real = self._region_ages(real)
+            self.forgot_sum += float((a_real > self.w["t_forget"]).mean())
+            self.oldest_sum += float(r_real.max())
+            self.known_steps += 1
+
+    def _forgotten_real(self):
+        """v6: cost over the cells that really burn; burning cells not on the drone's map count as forgotten (1)."""
+        wt, F = self.w, self.world.burning
+        if not F.any():
+            return 0.0
+        stale = np.where(self.B[F], np.minimum(1.0, (self.t - self.last_seen[F]) / wt["t_forget"]), 1.0)
+        if wt["forget_mode"] == "max":
+            lab, k = label(F, structure=EIGHT)
+            ids = lab[F]
+            return float((np.bincount(ids, weights=stale, minlength=k + 1)[1:]
+                          / np.maximum(np.bincount(ids, minlength=k + 1)[1:], 1)).max())
+        return float(stale.mean())
 
     # ------------------------------------------------------------------ observation
     def _crop(self, a, fill=0.0):
@@ -386,6 +429,10 @@ class PoCCore:
         if self.altitude:
             o[8] = self.alt / 2.0
             o[9] = self.health
+        if self.wind_obs:                                          # known wind field, 2x pooled, 0.5 = no wind
+            k = 8 + (2 if self.altitude else 0)
+            o[k] = 0.5 + 0.5 * pool(self.world.wx / WIND_MAX, "mean")
+            o[k + 1] = 0.5 + 0.5 * pool(self.world.wy / WIND_MAX, "mean")
         if self.conf_channel:                                      # confidence of the local cells, 0.5 = unknown
             if self.w["belief"]:
                 conf = (self.L + LMAX) / (2 * LMAX)
@@ -453,10 +500,11 @@ class PoCEnv(gym.Env):
     metadata = {"render_modes": []}
 
     def __init__(self, size=64, max_steps=300, fire_every=4, new_rate=0.01, map_types="all", weights=None,
-                 action_mode="primitive", grid=8, horizon=8, altitude=False, conf_channel=False):
+                 action_mode="primitive", grid=8, horizon=8, altitude=False, conf_channel=False, wind=False,
+                 wind_obs=False, end_on_loss=True):
         self.core = PoCCore(size=size, max_steps=max_steps, fire_every=fire_every, new_rate=new_rate,
-                            map_types=map_types, weights=weights, altitude=altitude, end_on_loss=True,
-                            conf_channel=conf_channel)
+                            map_types=map_types, weights=weights, altitude=altitude, end_on_loss=end_on_loss,
+                            conf_channel=conf_channel, wind=wind, wind_obs=wind_obs)
         assert not (altitude and action_mode == "goto"), "goto actions are not combined with altitude"
         self.observation_space = spaces.Box(0.0, 1.0, shape=(self.core.n_ch, OBS, OBS), dtype=np.float32)
         self.action_mode = action_mode
