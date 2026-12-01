@@ -130,6 +130,9 @@ def main():
     ap.add_argument("--n-steps", type=int, default=256)
     ap.add_argument("--batch-size", type=int, default=1024)
     ap.add_argument("--gamma", type=float, default=0.98)
+    ap.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda (SB3 default 0.95)")
+    ap.add_argument("--separate", action="store_true",
+                    help="separate CNNs for the actor and the critic (default: one shared CNN)")
     ap.add_argument("--ent-coef", type=float, default=0.01)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--size", type=int, default=64)
@@ -216,7 +219,8 @@ def main():
     act_kw = dict(action_mode=args.action_mode, grid=args.grid, horizon=args.horizon)
     print(f"PoC | size {args.size} | fire every {args.fire_every} steps | new fire rate {args.new_rate} | "
           f"wind {'strong' + (' (observed)' if args.wind_obs else ' (not observed)') if args.wind else 'light'} | "
-          f"actions {args.action_mode} | weights {weights} | envs {args.n_envs} x {args.n_steps} | cores {cores}",
+          f"actions {args.action_mode} | weights {weights} | envs {args.n_envs} x {args.n_steps} | cores {cores} | "
+          f"gamma {args.gamma} | gae lambda {args.gae_lambda} | lr {args.lr} | {'separate' if args.separate else 'shared'} CNN",
           flush=True)
 
     vec_cls = SubprocVecEnv if args.subproc else DummyVecEnv
@@ -226,22 +230,24 @@ def main():
         env = VecNormalize(env, norm_obs=False, norm_reward=True, gamma=args.gamma)
     policy_kwargs = dict(features_extractor_class=SmallCNN, features_extractor_kwargs=dict(features_dim=128),
                          normalize_images=False)
+    if args.separate:
+        policy_kwargs["share_features_extractor"] = False
+    ppo_kw = dict(n_steps=args.n_steps, batch_size=args.batch_size, n_epochs=4, gamma=args.gamma,
+                  gae_lambda=args.gae_lambda, learning_rate=args.lr, ent_coef=args.ent_coef)
     if args.init_from and _channels(args.init_from, args.device) != env.observation_space.shape[0]:
-        model = PPO("CnnPolicy", env, seed=args.seed, verbose=0, device=args.device, n_steps=args.n_steps,
-                    batch_size=args.batch_size, n_epochs=4, gamma=args.gamma, learning_rate=args.lr,
-                    ent_coef=args.ent_coef, clip_range=0.2, policy_kwargs=policy_kwargs)
+        model = PPO("CnnPolicy", env, seed=args.seed, verbose=0, device=args.device, clip_range=0.2,
+                    policy_kwargs=policy_kwargs, **ppo_kw)
         _load_adding_wind(model, args.init_from, args)
         print(f"starting from {args.init_from} (wind channels added with zero weights)", flush=True)
     elif args.init_from:
         model = PPO.load(args.init_from, env=env, device=args.device,
                          custom_objects=dict(policy_kwargs=policy_kwargs, learning_rate=args.lr,
                                              ent_coef=args.ent_coef, gamma=args.gamma, n_steps=args.n_steps,
-                                             batch_size=args.batch_size))
+                                             batch_size=args.batch_size, gae_lambda=args.gae_lambda))
         print(f"starting from {args.init_from}", flush=True)
     else:
-        model = PPO("CnnPolicy", env, seed=args.seed, verbose=0, device=args.device, n_steps=args.n_steps,
-                    batch_size=args.batch_size, n_epochs=4, gamma=args.gamma, learning_rate=args.lr,
-                    ent_coef=args.ent_coef, policy_kwargs=policy_kwargs)
+        model = PPO("CnnPolicy", env, seed=args.seed, verbose=0, device=args.device, policy_kwargs=policy_kwargs,
+                    **ppo_kw)
 
     eval_kw = dict(env_kw, map_types=args.maps)
 
