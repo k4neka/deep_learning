@@ -73,6 +73,8 @@ def main():
     ap.add_argument("--conf-channel", action="store_true")
     ap.add_argument("--wind", action="store_true")
     ap.add_argument("--wind-obs", action="store_true")
+    ap.add_argument("--blur", type=float, default=0.0,
+                    help="coarse view higher up: fire edges smeared 1 / 2 cells at medium / high with this probability")
     ap.add_argument("--eval-episodes", type=int, default=30)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--init-from", default=None, help="single-drone (or swarm) model to start from")
@@ -93,6 +95,7 @@ def main():
         weights["forget_on"] = "real"
     if args.belief:
         weights["belief"] = 1.0
+    weights["blur"] = args.blur
     core_kw = dict(size=args.size, max_steps=args.max_steps, fire_every=args.fire_every, new_rate=args.new_rate,
                    weights=weights, altitude=altitude, conf_channel=args.conf_channel, wind=args.wind,
                    wind_obs=args.wind_obs, n_drones=args.n_drones, swarm_reward=args.swarm_reward,

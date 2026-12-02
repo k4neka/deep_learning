@@ -161,6 +161,8 @@ def main():
     ap.add_argument("--t-forget", type=float, default=None, help="v4: steps after which known fire counts as forgotten")
     ap.add_argument("--forget-on", choices=["map", "real"], default=None,
                     help="forgotten cost over the drone's map (v4/v5) or over the real fire, fire not found = forgotten (v6)")
+    ap.add_argument("--blur", type=float, default=None,
+                    help="coarse view higher up: fire edges smeared 1 / 2 cells at medium / high with this probability")
     ap.add_argument("--wind", action="store_true", help="v6: stronger wind (medium level: faster downwind spread, "
                                                          "a wind shift, gusts, spot fires)")
     ap.add_argument("--wind-obs", action="store_true", help="v6: the drone observes the wind field (2 channels)")
@@ -207,7 +209,7 @@ def main():
                      ("rev", args.w_rev), ("beta", args.beta), ("forget", args.w_forget),
                      ("forget_mode", args.forget_mode), ("t_forget", args.t_forget), ("dmg", args.w_dmg),
                      ("loss", args.w_loss), ("q_med", args.q_med), ("q_high", args.q_high),
-                     ("forget_on", args.forget_on)]:
+                     ("forget_on", args.forget_on), ("blur", args.blur)]:
         if val is not None:
             weights[key] = val
     if args.belief:

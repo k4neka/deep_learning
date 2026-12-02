@@ -98,6 +98,12 @@ v6 (1 Dec 2026), two more options on top of the v5 confidence version:
       also observes the wind field (2 channels, 2x pooled over the whole map, 0.5 = no wind), as the drones of the
       full environment do; with wind_obs=False the same windy fire is flown "blind" (ablation).
 
+BLUR (2 Dec 2026, weights["blur"] = p > 0; default 0 = off): higher means coarser, not only noisier (altitude-dependent
+  sensor model with noise AND resolution loss, Popovic et al. 2020). At medium / high altitude a cell that does not
+  burn but lies within 1 / 2 cells of fire is reported as fire with probability p; the low view stays exact. The map
+  update does not know about it, so maps made from high up get fat, ragged fire edges until a lower look clears them.
+  Without it, flying high costs nothing once the confidence map filters the noise, and every policy stays high.
+
 Evaluation (metrics(), the same for every policy):
     iou           mean acc over the episode (main metric, higher is better)
     t_first       steps until the first fire is in the drone's map (censored at max_steps)
@@ -118,7 +124,7 @@ Evaluation (metrics(), the same for every policy):
 import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
-from scipy.ndimage import distance_transform_edt, label
+from scipy.ndimage import distance_transform_edt, label, binary_dilation
 
 from world import World, DIFFICULTY, MAP_TYPES
 
@@ -131,7 +137,7 @@ MOVES = {N_: (0, -1), S_: (0, 1), E_: (1, 0), W_: (-1, 0), HOVER: (0, 0)}
 DEFAULT_W = dict(acc=1.0, fix=1.0, exp=0.5, beta=3.0, d=10.0, z_min=10.0, exp_floor=0.0, stale=0.0,
                  age=0.0, fire_mult=10.0, t_fire=20.0, t_empty=60.0, rev=0.0,
                  forget=0.0, forget_mode="mean", t_forget=30.0, dmg=0.0, loss=0.0,
-                 belief=0.0, q_med=0.8, q_high=0.4, forget_on="map")
+                 belief=0.0, q_med=0.8, q_high=0.4, forget_on="map", blur=0.0)
 V3_W = dict(acc=0.3, fix=1.0, exp=0.0, age=1.0, stale=1.0)       # changes on top of DEFAULT_W for preset v3
 V4_W = dict(V3_W, rev=0.1, t_fire=60.0, forget=0.5)               # changes on top of DEFAULT_W for preset v4
 V5_W = dict(V4_W, forget=1.0, dmg=1.0, loss=5.0)                  # v4 w1 + heat damage, for preset v5
@@ -142,6 +148,7 @@ R_ALT = [3, 7, 15]
 MISS_ALT = [0.0, 0.05, 0.15]
 FA_ALT = [0.0, 0.002, 0.004]
 # look quality per altitude: low 1.0, medium weights["q_med"], high weights["q_high"]
+BLUR_D = [0, 1, 2]                        # blur: fire edges smeared by this many cells at low / medium / high
 LMAX, T_IN, T_OUT = 8.0, 7.0, 3.0         # confidence map: log-odds cap, enter-fire and stay-fire thresholds
 HEAT = 0.7                                # intensity above which low flight damages the drone
 DMG_RATE = 0.25                           # damage per step = DMG_RATE * intensity (health starts at 1)
@@ -231,6 +238,14 @@ class PoCCore:
         if self.altitude and self.alt > 0:                         # noisy sensor at medium / high altitude
             u = self.sense_rng.random(F.shape)
             obs = np.where(F, u >= MISS_ALT[self.alt], u < FA_ALT[self.alt])
+            if wt["blur"] > 0:                                     # coarse view: fire seen spilling over its edge
+                d = BLUR_D[self.alt]
+                n = self.size
+                Y0, Y1, X0, X1 = max(0, y0 - d), min(n, y1 + d), max(0, x0 - d), min(n, x1 + d)
+                near = binary_dilation(w.burning[Y0:Y1, X0:X1], iterations=d)[y0 - Y0:y0 - Y0 + F.shape[0],
+                                                                              x0 - X0:x0 - X0 + F.shape[1]]
+                edge = near & ~F
+                obs = obs | (edge & (self.sense_rng.random(F.shape) < wt["blur"]))
         else:
             obs = F
         q = (1.0, wt["q_med"], wt["q_high"])[self.alt] if self.altitude else 1.0
