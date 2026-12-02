@@ -28,6 +28,20 @@ Design (literature in the project notes, section 5):
   - Single-drone behaviour is the poc.py code: PoCSwarm swaps each drone's state (position, altitude, health) in
     and runs the same move / look / observe code.
 
+Options added after greedy flying high beat the swarm (2 Dec 2026, "v2"; all off by default = earlier runs):
+  - w_refresh: a drone's own credit for keeping the known fire fresh. The forgotten-fire cost is the same number
+    for every drone, so no drone learns that IT should go back to an old fire. With w_refresh each drone also gets
+    w_refresh x (forgotten-fire value just before its look - just after its look): the drones look one after the
+    other, so this is exactly the share of the team's forgotten-fire drop that its own look caused (a difference
+    reward on that term, like "marginal" for the other terms).
+  - fire_age_obs: one more global channel (2x pooled like the others): for each block, the age of the stalest
+    believed-burning cell, min(1, age / 60), 0 where no fire is believed. The drones already see the mean age of all
+    cells; this shows directly which known fire nobody has looked at for a while (what greedy goes to).
+  - others_trail: one more channel: where each other drone was over its last TRAIL steps (newest = 1, fading), so a
+    drone can see where the others are heading, not only where they are (greedy hands out fires; ours cannot talk).
+  Channel order: single-drone channels, other drones, fire age, trails (new channels last, so an older model can be
+  loaded with zero weights on them).
+
 Training (train_swarm.py): every drone of every world is one slot of an SB3 VecEnv (SwarmVecEnv), so plain PPO
 trains the shared policy on all drones' experience.
 """
@@ -36,19 +50,23 @@ import gymnasium as gym
 from gymnasium import spaces
 from stable_baselines3.common.vec_env import VecEnv, SubprocVecEnv, DummyVecEnv
 
-from poc import (PoCCore, MOVES, MOVE, HOVER, UP, DOWN, HEAT, DMG_RATE, OBS, R, R_ALT, Lawnmower, step_towards,
-                 E_, W_, N_, S_)
+from poc import (PoCCore, MOVES, MOVE, HOVER, UP, DOWN, HEAT, DMG_RATE, OBS, R, R_ALT, AGE_CAP, Lawnmower,
+                 step_towards, E_, W_, N_, S_)
+
+TRAIL = 12                                                        # steps of the other drones' trails (others_trail)
 
 
 class PoCSwarm(PoCCore):
-    def __init__(self, n_drones=3, swarm_reward="marginal", w_prox=0.0, others_channel=True, team_spirit=0.0, **kw):
+    def __init__(self, n_drones=3, swarm_reward="marginal", w_prox=0.0, others_channel=True, team_spirit=0.0,
+                 w_refresh=0.0, fire_age_obs=False, others_trail=False, **kw):
         super().__init__(**kw)
         assert swarm_reward in ("team", "marginal", "indep")
         self.n_drones, self.swarm_reward, self.w_prox = n_drones, swarm_reward, w_prox
         self.others_channel = others_channel
         self.team_spirit = team_spirit
+        self.w_refresh, self.fire_age_obs, self.others_trail = w_refresh, fire_age_obs, others_trail
         self.n_ch_single = self.n_ch
-        self.n_ch = self.n_ch + (1 if others_channel else 0)
+        self.n_ch = self.n_ch + (1 if others_channel else 0) + (1 if fire_age_obs else 0) + (1 if others_trail else 0)
 
     # ------------------------------------------------------------------ per-drone state
     def _load(self, i):
@@ -66,6 +84,7 @@ class PoCSwarm(PoCCore):
         self.drones = [dict(pos=np.array([x, n - 2]), alt=1, health=1.0, alive=True, prev_dir=None) for x in xs]
         self.drone_alt_steps = np.zeros((N, 3))
         self.overlap_sum = 0.0
+        self.trails = [[d["pos"].copy()] for d in self.drones]
         for i in range(N):
             self._load(i)
             self._sense()
@@ -131,6 +150,7 @@ class PoCSwarm(PoCCore):
                     self.reversals += 1
                 self.prev_dir = (dx, dy)
             self._store(i)
+            self.trails[i] = (self.trails[i] + [self.pos.copy()])[-TRAIL:]
         self.t += 1                                               # 2) the fire advances once
         self._fire_acc += 1.0 / self.fire_every
         while self._fire_acc >= 1.0 - 1e-9:
@@ -150,12 +170,17 @@ class PoCSwarm(PoCCore):
                     snap = self._snapshot()
                     fix_alone[i], _, age_alone[i], _ = self._sense()
                     self._restore(snap)
+        refresh = np.zeros(N)
         for i in order:
             self._load(i)
             if self.alive:
                 self.alt_steps[self.alt] += 1
                 self.drone_alt_steps[i, self.alt] += 1
+                if self.w_refresh:
+                    before = self._forget_value()
                 f, _nov, a_r, dwell = self._sense()
+                if self.w_refresh:
+                    refresh[i] = before - self._forget_value()
                 fix[i], age_r[i] = f, a_r
                 self.dwell += int(dwell)
                 if self.altitude and self.alt == 0:
@@ -184,14 +209,22 @@ class PoCSwarm(PoCCore):
         else:
             fix_c, age_c = fix, age_r
         r = (wt["acc"] * acc + wt["fix"] * fix_c / z + wt["age"] * age_c - wt["rev"] * rev - wt["forget"] * forgotten
-             - wt["dmg"] * dmg - wt["loss"] * lost - self.w_prox * overlap)
+             - wt["dmg"] * dmg - wt["loss"] * lost - self.w_prox * overlap + self.w_refresh * refresh)
         if self.team_spirit:
             r = (1.0 - self.team_spirit) * r + self.team_spirit * r.mean()
         self.acc_sum += acc
         parts = [dict(acc=acc, fix=fix_c[i] / z, age=age_c[i], rev=rev[i], forget=forgotten, dmg=dmg[i],
-                      loss=lost[i], overlap=overlap[i]) for i in range(N)]
+                      loss=lost[i], overlap=overlap[i], refresh=refresh[i]) for i in range(N)]
         done = self.t >= self.max_steps or (self.end_on_loss and not any(d["alive"] for d in self.drones))
         return r, done, parts
+
+    def _forget_value(self):
+        """The forgotten-fire value of the shared map (mean over believed-burning cells of min(1, age / t_forget)),
+        without touching the metric counters; used for each drone's own refresh credit (w_refresh)."""
+        if not self.B.any():
+            return 0.0
+        age = np.minimum(AGE_CAP, self.t - self.last_seen[self.B])
+        return float(np.minimum(1.0, age / self.w["t_forget"]).mean())
 
     def _others_map(self, i):
         n, f = self.size, self.size // OBS
@@ -201,6 +234,24 @@ class PoCSwarm(PoCCore):
                 m[y0:y1, x0:x1] = 1.0
         return m.reshape(OBS, f, OBS, f).mean(axis=(1, 3))
 
+    def _fire_age_map(self):
+        n, f = self.size, self.size // OBS
+        a = np.where(self.B, np.minimum(1.0, (self.t - self.last_seen) / AGE_CAP), 0.0).astype(np.float32)
+        return a.reshape(OBS, f, OBS, f).max(axis=(1, 3))
+
+    def _trail_map(self, i):
+        f = self.size // OBS
+        m = np.zeros((OBS, OBS), dtype=np.float32)
+        for k, d in enumerate(self.drones):
+            if k == i or not d["alive"]:
+                continue
+            tr = self.trails[k]
+            for j, (x, y) in enumerate(tr):                       # oldest first; the newest position counts 1
+                w = (j + 1) / len(tr)
+                cy, cx = min(OBS - 1, y // f), min(OBS - 1, x // f)
+                m[cy, cx] = max(m[cy, cx], w)
+        return m
+
     def observe_drone(self, i, single=False):
         """Observation of drone i. single=True: only the single-drone channels (to run a single-drone model)."""
         self._load(i)
@@ -209,9 +260,18 @@ class PoCSwarm(PoCCore):
             o = PoCCore.observe(self)
         finally:
             self.n_ch = n_ch
-        if single or not self.others_channel:
+        if single:
             return o
-        return np.concatenate([o, self._others_map(i)[None]], axis=0)
+        extra = []
+        if self.others_channel:
+            extra.append(self._others_map(i))
+        if self.fire_age_obs:
+            extra.append(self._fire_age_map())
+        if self.others_trail:
+            extra.append(self._trail_map(i))
+        if not extra:
+            return o
+        return np.concatenate([o, np.stack(extra)], axis=0)
 
     def observe(self):
         return np.stack([self.observe_drone(i) for i in range(self.n_drones)])

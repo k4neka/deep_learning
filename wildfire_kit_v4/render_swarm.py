@@ -33,6 +33,9 @@ ap.add_argument("--maps", default="rolling_hills,mountain_valley,dense_forest,fa
 ap.add_argument("--out", default="swarm.mp4")
 ap.add_argument("--title", default=None)
 ap.add_argument("--sampled", action="store_true", help="sample actions from the policy instead of taking the most likely one")
+ap.add_argument("--fire-age-obs", action="store_true", help="the model was trained with --fire-age-obs")
+ap.add_argument("--others-trail", action="store_true", help="the model was trained with --others-trail")
+ap.add_argument("--greedy-high", action="store_true", help="compare with greedy flying high instead of medium")
 args = ap.parse_args()
 
 TERRAIN_COLORS = ["#5b9bd5", "#9e9e9e", "#b9ad94", "#d6e8a8", "#3f7d3b", "#7b2cbf", "#e9c46a"]
@@ -43,17 +46,19 @@ ALT_NAMES = ["low", "med", "high"]
 TRAIL = 50
 
 model = PPO.load(args.model, device="cpu")
-n_ch = model.observation_space.shape[0]
+n_ch = model.observation_space.shape[0] - int(args.fire_age_obs) - int(args.others_trail)
 W = dict(DEFAULT_W, **V5_W, belief=1.0)
 kw = dict(size=args.size, max_steps=args.max_steps, fire_every=args.fire_every, new_rate=0.01, weights=W, altitude=True,
           conf_channel=True, wind=True, wind_obs=n_ch in (13, 14), n_drones=args.n_drones, swarm_reward="indep",
-          others_channel=n_ch in (12, 14), map_types=args.maps)
+          others_channel=n_ch in (12, 14), map_types=args.maps, fire_age_obs=args.fire_age_obs,
+          others_trail=args.others_trail)
 
 runs = []
 import torch
 torch.manual_seed(args.seed)
 swarm_name = "Swarm (PPO, sampled actions)" if args.sampled else "Swarm (PPO, shared policy)"
-for name, pol in [(swarm_name, SwarmPPO(model, not args.sampled)), ("Greedy, one fire per drone", SwarmGreedy())]:
+for name, pol in [(swarm_name, SwarmPPO(model, not args.sampled)), ("Greedy flying high, one fire per drone" if args.greedy_high else "Greedy, one fire per drone",
+                    SwarmGreedy(2 if args.greedy_high else 1))]:
     c = PoCSwarm(**kw).reset(seed=args.seed)
     pol.reset(c)
     fr, iou, ov, paths, done = [], [], [], [[] for _ in range(args.n_drones)], False

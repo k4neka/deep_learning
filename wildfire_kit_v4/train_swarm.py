@@ -9,6 +9,12 @@ with zero weights, so the swarm begins exactly as N copies of the single drone a
 Rewards: --swarm-reward team | marginal | indep, plus --w-prox (penalty for overlapping views); --no-others hides
 the other drones from the observation. Final evaluation: random, lawnmower in strips, greedy with task allocation,
 the single-drone model copied to every drone ("copies", no coordination) and the trained swarm, on the same missions.
+
+v2 options (2 Dec 2026, see swarm_poc.py; all off by default): --w-refresh (each drone's own credit for refreshing
+known fire), --fire-age-obs and --others-trail (two more input channels), --critic-warmup N (first N steps train only
+the value head, for a start model whose critic does not match the reward, e.g. one imitating greedy: bc_swarm.py).
+--init-from accepts a model with fewer input channels than the swarm needs: the missing ones (always the last) get
+zero weights. With --n-drones 1 --no-others the same evaluation compares the single-drone model with greedy.
 """
 import argparse
 import json
@@ -31,7 +37,7 @@ FRACTION = FRACTION + ("overlap",)
 
 
 def _load_adding_channel(model, path, device):
-    """Copy a single-drone model into `model`, which has ONE more input channel (the other drones, last)."""
+    """Copy a model into `model`, which has MORE input channels (the new ones are the last): zero weights on them."""
     old = PPO.load(path, device=device)
     src, dst = old.policy.state_dict(), model.policy.state_dict()
     for name, w in src.items():
@@ -43,6 +49,14 @@ def _load_adding_channel(model, path, device):
             dst[name] = new
     model.policy.load_state_dict(dst)
     return old
+
+
+def _train_actor(model, on):
+    """on=False freezes everything but the value head (critic warm-up); on=True unfreezes all."""
+    for name, p in model.policy.named_parameters():
+        if not (name.startswith("value_net") or name.startswith("mlp_extractor.value_net")
+                or name.startswith("vf_features_extractor")):
+            p.requires_grad_(on)
 
 
 def main():
@@ -75,6 +89,12 @@ def main():
     ap.add_argument("--wind-obs", action="store_true")
     ap.add_argument("--greedy-high", action="store_true",
                     help="also evaluate greedy and lawnmower flying at high altitude (baselines greedy_high, lawnmower_high)")
+    ap.add_argument("--w-refresh", type=float, default=0.0,
+                    help="each drone's own credit x the drop of the forgotten-fire value its look caused")
+    ap.add_argument("--fire-age-obs", action="store_true", help="extra channel: age of the stalest known fire per block")
+    ap.add_argument("--others-trail", action="store_true", help="extra channel: the other drones' recent trails")
+    ap.add_argument("--critic-warmup", type=int, default=0,
+                    help="drone steps that train only the value head before normal training (not counted in --steps)")
     ap.add_argument("--blur", type=float, default=0.0,
                     help="coarse view higher up: fire edges smeared 1 / 2 cells at medium / high with this probability")
     ap.add_argument("--eval-episodes", type=int, default=30)
@@ -101,10 +121,14 @@ def main():
     core_kw = dict(size=args.size, max_steps=args.max_steps, fire_every=args.fire_every, new_rate=args.new_rate,
                    weights=weights, altitude=altitude, conf_channel=args.conf_channel, wind=args.wind,
                    wind_obs=args.wind_obs, n_drones=args.n_drones, swarm_reward=args.swarm_reward,
-                   w_prox=args.w_prox, others_channel=not args.no_others, team_spirit=args.team_spirit)
+                   w_prox=args.w_prox, others_channel=not args.no_others, team_spirit=args.team_spirit,
+                   w_refresh=args.w_refresh, fire_age_obs=args.fire_age_obs, others_trail=args.others_trail)
+    n_extra = (0 if args.no_others else 1) + int(args.fire_age_obs) + int(args.others_trail)
     metrics = SWARM_METRICS + (ALT_METRICS if altitude else [])
     print(f"Swarm | {args.n_drones} drones | reward {args.swarm_reward} | overlap penalty {args.w_prox} | "
-          f"others {'hidden' if args.no_others else 'observed'} | team spirit {args.team_spirit} | size {args.size} | {args.max_steps} steps | "
+          f"others {'hidden' if args.no_others else 'observed'} | team spirit {args.team_spirit} | "
+          f"refresh credit {args.w_refresh} | fire-age channel {args.fire_age_obs} | trails {args.others_trail} | "
+          f"critic warm-up {args.critic_warmup} | size {args.size} | {args.max_steps} steps | "
           f"fire every {args.fire_every} | wind {'strong' if args.wind else 'light'} | weights {weights} | "
           f"worlds {args.n_worlds} x {args.n_drones} drones x {args.n_steps} | cores {cores}", flush=True)
 
@@ -123,13 +147,16 @@ def main():
             model = PPO.load(args.init_from, env=env, device=args.device,
                              custom_objects=dict(policy_kwargs=policy_kwargs, **ppo_kw))
             print(f"starting from {args.init_from}", flush=True)
-        elif c_old + 1 == c_new:
+        elif c_old < c_new and c_old >= c_new - n_extra:
             model = PPO("CnnPolicy", env, seed=args.seed, verbose=0, device=args.device, policy_kwargs=policy_kwargs,
                         **ppo_kw)
-            single = _load_adding_channel(model, args.init_from, args.device)
-            print(f"starting from {args.init_from} (other-drones channel added with zero weights)", flush=True)
+            old = _load_adding_channel(model, args.init_from, args.device)
+            if c_old == c_new - n_extra:                          # a single-drone model: also the "copies" baseline
+                single = old
+            print(f"starting from {args.init_from} ({c_new - c_old} new input channel(s) added with zero weights)",
+                  flush=True)
         else:
-            raise SystemExit(f"--init-from has {c_old} input channels, this swarm needs {c_new} (or {c_new - 1})")
+            raise SystemExit(f"--init-from has {c_old} input channels, this swarm needs {c_new - n_extra} to {c_new}")
     else:
         model = PPO("CnnPolicy", env, seed=args.seed, verbose=0, device=args.device, policy_kwargs=policy_kwargs,
                     **ppo_kw)
@@ -137,11 +164,18 @@ def main():
         single = PPO.load(args.single_model, device=args.device)
     elif single is None and args.init_from:                       # the starting model, if it is a single-drone one
         cand = PPO.load(args.init_from, device=args.device)
-        if cand.observation_space.shape[0] == env.observation_space.shape[0] - (0 if args.no_others else 1):
+        if cand.observation_space.shape[0] == env.observation_space.shape[0] - n_extra:
             single = cand
 
     eval_kw = dict(core_kw, map_types=args.maps, new_rate=args.eval_new_rate)
     t0, log, done = time.time(), [], 0
+    if args.critic_warmup > 0 and args.steps > 0:
+        _train_actor(model, False)
+        model.learn(args.critic_warmup, reset_num_timesteps=False)
+        _train_actor(model, True)
+        m = evaluate_swarm(SwarmPPO(model, True), range(2000, 2006), **eval_kw)
+        print(f"[{(time.time() - t0) / 60:5.1f} min] critic warm-up {args.critic_warmup} steps done (policy unchanged)  "
+              f"IoU={np.mean(m['iou']):.3f}", flush=True)
     chunk = max(args.steps // 8, env.num_envs * args.n_steps)
     while done < args.steps:
         model.learn(chunk, reset_num_timesteps=False)
@@ -162,7 +196,7 @@ def main():
     pols = [("random", SwarmRandom()), ("lawnmower", SwarmLawnmower()), ("greedy", SwarmGreedy())]
     if args.greedy_high:
         pols += [("lawnmower_high", SwarmLawnmower(2)), ("greedy_high", SwarmGreedy(2))]
-    if single is not None:
+    if single is not None and args.n_drones > 1:                  # with one drone "copies" would be the model itself
         pols.append(("copies", SwarmPPO(single, True, single=True)))
     pols += [("ppo", SwarmPPO(model, True)), ("ppo_stoch", SwarmPPO(model, False))]
     final = {}
@@ -172,9 +206,13 @@ def main():
 
     bases = [b for b in ("random", "lawnmower", "greedy", "lawnmower_high", "greedy_high", "copies")
              if b in final["train_maps"]]
-    lines = [f"Swarm of {args.n_drones} drones sharing one confidence map, one shared policy. Reward: "
-             f"{args.swarm_reward}, overlap penalty {args.w_prox}, team spirit {args.team_spirit}, other drones "
-             f"{'hidden' if args.no_others else 'observed'}. Size {args.size}, {args.max_steps} steps, fire every "
+    head = (f"Single drone (--n-drones 1): the model and greedy / lawnmower with one drone, same missions. "
+            if args.n_drones == 1 else
+            f"Swarm of {args.n_drones} drones sharing one confidence map, one shared policy. Reward: "
+            f"{args.swarm_reward}, overlap penalty {args.w_prox}, team spirit {args.team_spirit}, refresh credit "
+            f"{args.w_refresh}, other drones {'hidden' if args.no_others else 'observed'}"
+            f"{', fire-age channel' if args.fire_age_obs else ''}{', trails' if args.others_trail else ''}. ")
+    lines = [head + f"Size {args.size}, {args.max_steps} steps, fire every "
              f"{args.fire_every}, wind {'strong' if args.wind else 'light'}, new fire rate {args.eval_new_rate}, "
              f"{args.eval_episodes} missions per cell (seeds {seeds[0]}-{seeds[-1]}), mean +- 95% interval. IoU of the "
              f"shared map with the real fire. Overlap = mean share of a drone's view also covered by another drone. "
