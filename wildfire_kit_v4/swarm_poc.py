@@ -19,6 +19,9 @@ Design (literature in the project notes, section 5):
                   Looking at fire nobody watches pays; sitting on top of another drone pays nothing (a difference
                   reward: team result with me minus team result without me, Agogino & Tumer; Yanes Luis et al.
                   2025 split a cell's reward between the agents that cover it).
+      team_spirit  tau in [0, 1] blends any of these with the team's mean: r_i <- (1 - tau) r_i + tau mean_j r_j
+                  ("team spirit", OpenAI Five, Berner et al. 2019; used with MAPPO for UAV fire teams); tau = 0 keeps
+                  the drone's own reward, tau = 1 is a pure team reward.
     plus, for every drone, the shared terms of the single drone (map accuracy, forgotten-fire cost) and its own heat
     damage, and optionally w_prox x (share of its view that another drone also covers) as a penalty for overlapping
     (Julian & Kochenderfer: small proximity penalty with more than two aircraft).
@@ -38,11 +41,12 @@ from poc import (PoCCore, MOVES, MOVE, HOVER, UP, DOWN, HEAT, DMG_RATE, OBS, R, 
 
 
 class PoCSwarm(PoCCore):
-    def __init__(self, n_drones=3, swarm_reward="marginal", w_prox=0.0, others_channel=True, **kw):
+    def __init__(self, n_drones=3, swarm_reward="marginal", w_prox=0.0, others_channel=True, team_spirit=0.0, **kw):
         super().__init__(**kw)
         assert swarm_reward in ("team", "marginal", "indep")
         self.n_drones, self.swarm_reward, self.w_prox = n_drones, swarm_reward, w_prox
         self.others_channel = others_channel
+        self.team_spirit = team_spirit
         self.n_ch_single = self.n_ch
         self.n_ch = self.n_ch + (1 if others_channel else 0)
 
@@ -181,6 +185,8 @@ class PoCSwarm(PoCCore):
             fix_c, age_c = fix, age_r
         r = (wt["acc"] * acc + wt["fix"] * fix_c / z + wt["age"] * age_c - wt["rev"] * rev - wt["forget"] * forgotten
              - wt["dmg"] * dmg - wt["loss"] * lost - self.w_prox * overlap)
+        if self.team_spirit:
+            r = (1.0 - self.team_spirit) * r + self.team_spirit * r.mean()
         self.acc_sum += acc
         parts = [dict(acc=acc, fix=fix_c[i] / z, age=age_c[i], rev=rev[i], forget=forgotten, dmg=dmg[i],
                       loss=lost[i], overlap=overlap[i]) for i in range(N)]

@@ -51,6 +51,8 @@ def main():
     ap.add_argument("--swarm-reward", choices=["team", "marginal", "indep"], default="marginal")
     ap.add_argument("--w-prox", type=float, default=0.0, help="penalty x share of the own view another drone also covers")
     ap.add_argument("--no-others", action="store_true", help="drones do not observe where the others are")
+    ap.add_argument("--team-spirit", type=float, default=0.0,
+                    help="blend each drone's reward with the team mean: (1 - tau) own + tau mean (0 = own only)")
     ap.add_argument("--steps", type=int, default=3_000_000, help="drone steps (all drones together)")
     ap.add_argument("--n-worlds", type=int, default=8, help="parallel worlds (x n-drones PPO slots)")
     ap.add_argument("--n-steps", type=int, default=256)
@@ -94,10 +96,10 @@ def main():
     core_kw = dict(size=args.size, max_steps=args.max_steps, fire_every=args.fire_every, new_rate=args.new_rate,
                    weights=weights, altitude=altitude, conf_channel=args.conf_channel, wind=args.wind,
                    wind_obs=args.wind_obs, n_drones=args.n_drones, swarm_reward=args.swarm_reward,
-                   w_prox=args.w_prox, others_channel=not args.no_others)
+                   w_prox=args.w_prox, others_channel=not args.no_others, team_spirit=args.team_spirit)
     metrics = SWARM_METRICS + (ALT_METRICS if altitude else [])
     print(f"Swarm | {args.n_drones} drones | reward {args.swarm_reward} | overlap penalty {args.w_prox} | "
-          f"others {'hidden' if args.no_others else 'observed'} | size {args.size} | {args.max_steps} steps | "
+          f"others {'hidden' if args.no_others else 'observed'} | team spirit {args.team_spirit} | size {args.size} | {args.max_steps} steps | "
           f"fire every {args.fire_every} | wind {'strong' if args.wind else 'light'} | weights {weights} | "
           f"worlds {args.n_worlds} x {args.n_drones} drones x {args.n_steps} | cores {cores}", flush=True)
 
@@ -163,7 +165,7 @@ def main():
 
     bases = [b for b in ("random", "lawnmower", "greedy", "copies") if b in final["train_maps"]]
     lines = [f"Swarm of {args.n_drones} drones sharing one confidence map, one shared policy. Reward: "
-             f"{args.swarm_reward}, overlap penalty {args.w_prox}, other drones "
+             f"{args.swarm_reward}, overlap penalty {args.w_prox}, team spirit {args.team_spirit}, other drones "
              f"{'hidden' if args.no_others else 'observed'}. Size {args.size}, {args.max_steps} steps, fire every "
              f"{args.fire_every}, wind {'strong' if args.wind else 'light'}, new fire rate {args.eval_new_rate}, "
              f"{args.eval_episodes} missions per cell (seeds {seeds[0]}-{seeds[-1]}), mean +- 95% interval. IoU of the "
