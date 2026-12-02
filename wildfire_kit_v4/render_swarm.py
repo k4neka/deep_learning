@@ -32,6 +32,7 @@ ap.add_argument("--fire-every", type=float, default=1.0)
 ap.add_argument("--maps", default="rolling_hills,mountain_valley,dense_forest,farmland")
 ap.add_argument("--out", default="swarm.mp4")
 ap.add_argument("--title", default=None)
+ap.add_argument("--sampled", action="store_true", help="sample actions from the policy instead of taking the most likely one")
 args = ap.parse_args()
 
 TERRAIN_COLORS = ["#5b9bd5", "#9e9e9e", "#b9ad94", "#d6e8a8", "#3f7d3b", "#7b2cbf", "#e9c46a"]
@@ -49,7 +50,10 @@ kw = dict(size=args.size, max_steps=args.max_steps, fire_every=args.fire_every, 
           others_channel=n_ch in (12, 14), map_types=args.maps)
 
 runs = []
-for name, pol in [("Swarm (PPO, shared policy)", SwarmPPO(model, True)), ("Greedy, one fire per drone", SwarmGreedy())]:
+import torch
+torch.manual_seed(args.seed)
+swarm_name = "Swarm (PPO, sampled actions)" if args.sampled else "Swarm (PPO, shared policy)"
+for name, pol in [(swarm_name, SwarmPPO(model, not args.sampled)), ("Greedy, one fire per drone", SwarmGreedy())]:
     c = PoCSwarm(**kw).reset(seed=args.seed)
     pol.reset(c)
     fr, iou, ov, paths, done = [], [], [], [[] for _ in range(args.n_drones)], False

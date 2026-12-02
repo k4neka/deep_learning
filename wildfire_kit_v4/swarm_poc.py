@@ -328,23 +328,31 @@ class SwarmRandom:
 
 
 class SwarmLawnmower:
-    """The map is cut into N vertical strips; each drone sweeps its own strip (medium altitude)."""
+    """The map is cut into N vertical strips; each drone sweeps its own strip (medium altitude by default;
+    alt=2 climbs first and spaces the lanes for the high view)."""
+
+    def __init__(self, alt=1):
+        self.alt = alt
 
     def reset(self, core):
-        n, N, lane = core.size, core.n_drones, 2 * R + 1
+        r = R_ALT[self.alt] if self.alt != 1 else R
+        n, N, lane = core.size, core.n_drones, 2 * r + 1
         self.wps, self.k = [], [0] * N
         for i in range(N):
             a, b = n * i // N, n * (i + 1) // N
-            xs = list(range(a + R, b, lane)) or [(a + b) // 2]
+            xs = list(range(a + r, b, lane)) or [(a + b) // 2]
             wp = []
             for j, x in enumerate(xs):
-                ys = (n - 1 - R, R) if j % 2 == 0 else (R, n - 1 - R)
+                ys = (n - 1 - r, r) if j % 2 == 0 else (r, n - 1 - r)
                 wp += [(x, ys[0]), (x, ys[1])]
             self.wps.append(wp)
 
     def act(self, core):
         out = []
         for i, d in enumerate(core.drones):
+            if d["alt"] != self.alt:
+                out.append(UP if d["alt"] < self.alt else DOWN)
+                continue
             a = HOVER
             for _ in range(len(self.wps[i])):
                 tx, ty = self.wps[i][self.k[i]]
@@ -360,24 +368,28 @@ class SwarmLawnmower:
 class SwarmGreedy:
     """Greedy with task allocation: each drone goes to the known burning cell seen longest ago that no other drone
     has claimed (claims are cells within 2R of a target already taken); with no free target it sweeps its own
-    strip. Medium altitude."""
+    strip. Medium altitude by default; alt=2 flies high (climbs first, claims scaled to the high view)."""
+
+    def __init__(self, alt=1):
+        self.alt = alt
 
     def reset(self, core):
-        self.sweep = SwarmLawnmower()
+        self.sweep = SwarmLawnmower(self.alt)
         self.sweep.reset(core)
 
     def act(self, core):
         sweep = self.sweep.act(core)
         out = []
-        if not core.B.any():
+        if not core.B.any() or any(d["alt"] != self.alt for d in core.drones):
             return sweep
+        r = R_ALT[self.alt] if self.alt != 1 else R
         ys, xs = np.nonzero(core.B)
         age = core.t - core.last_seen[ys, xs]
         claimed = []
         for i, d in enumerate(core.drones):
             free = np.ones(len(xs), dtype=bool)
             for cx, cy in claimed:
-                free &= (np.abs(xs - cx) > 2 * R) | (np.abs(ys - cy) > 2 * R)
+                free &= (np.abs(xs - cx) > 2 * r) | (np.abs(ys - cy) > 2 * r)
             if not free.any():
                 out.append(sweep[i])
                 continue

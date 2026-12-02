@@ -73,6 +73,8 @@ def main():
     ap.add_argument("--conf-channel", action="store_true")
     ap.add_argument("--wind", action="store_true")
     ap.add_argument("--wind-obs", action="store_true")
+    ap.add_argument("--greedy-high", action="store_true",
+                    help="also evaluate greedy and lawnmower flying at high altitude (baselines greedy_high, lawnmower_high)")
     ap.add_argument("--blur", type=float, default=0.0,
                     help="coarse view higher up: fire edges smeared 1 / 2 cells at medium / high with this probability")
     ap.add_argument("--eval-episodes", type=int, default=30)
@@ -158,6 +160,8 @@ def main():
 
     seeds = range(5000, 5000 + args.eval_episodes)
     pols = [("random", SwarmRandom()), ("lawnmower", SwarmLawnmower()), ("greedy", SwarmGreedy())]
+    if args.greedy_high:
+        pols += [("lawnmower_high", SwarmLawnmower(2)), ("greedy_high", SwarmGreedy(2))]
     if single is not None:
         pols.append(("copies", SwarmPPO(single, True, single=True)))
     pols += [("ppo", SwarmPPO(model, True)), ("ppo_stoch", SwarmPPO(model, False))]
@@ -166,7 +170,8 @@ def main():
         kw = dict(eval_kw, map_types=maps)
         final[split] = {name: evaluate_swarm(pol, seeds, **kw) for name, pol in pols}
 
-    bases = [b for b in ("random", "lawnmower", "greedy", "copies") if b in final["train_maps"]]
+    bases = [b for b in ("random", "lawnmower", "greedy", "lawnmower_high", "greedy_high", "copies")
+             if b in final["train_maps"]]
     lines = [f"Swarm of {args.n_drones} drones sharing one confidence map, one shared policy. Reward: "
              f"{args.swarm_reward}, overlap penalty {args.w_prox}, team spirit {args.team_spirit}, other drones "
              f"{'hidden' if args.no_others else 'observed'}. Size {args.size}, {args.max_steps} steps, fire every "
