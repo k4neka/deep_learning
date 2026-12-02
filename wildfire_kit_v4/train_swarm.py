@@ -1,0 +1,198 @@
+"""
+Swarm training (2 Dec 2026): N drones, one shared policy, one shared confidence map (swarm_poc.py).
+
+Start from a single-drone model: its weights drive every drone; the extra input (where the other drones look) starts
+with zero weights, so the swarm begins exactly as N copies of the single drone and learns to coordinate.
+    python train_swarm.py --preset v5 --belief --conf-channel --wind --wind-obs --size 128 --max-steps 600 \
+        --n-drones 3 --swarm-reward marginal --w-prox 0.3 --fire-every 1 \
+        --init-from runs/big_confwind_s0_fe1/model.zip --out runs/swarm_marginal_prox
+Rewards: --swarm-reward team | marginal | indep, plus --w-prox (penalty for overlapping views); --no-others hides
+the other drones from the observation. Final evaluation: random, lawnmower in strips, greedy with task allocation,
+the single-drone model copied to every drone ("copies", no coordination) and the trained swarm, on the same missions.
+"""
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+import torch
+from stable_baselines3 import PPO
+from stable_baselines3.common.vec_env import VecNormalize
+
+from poc import DEFAULT_W, V3_W, V4_W, V5_W
+from swarm_poc import (SwarmVecEnv, SwarmPPO, SwarmRandom, SwarmLawnmower, SwarmGreedy, evaluate_swarm)
+from train_ppo import SmallCNN
+from train_poc import METRICS, ALT_METRICS, FRACTION, HEADERS, ci
+
+SWARM_METRICS = METRICS + ["overlap"]
+HEADERS = dict(HEADERS, overlap="Overlap")
+FRACTION = FRACTION + ("overlap",)
+
+
+def _load_adding_channel(model, path, device):
+    """Copy a single-drone model into `model`, which has ONE more input channel (the other drones, last)."""
+    old = PPO.load(path, device=device)
+    src, dst = old.policy.state_dict(), model.policy.state_dict()
+    for name, w in src.items():
+        if dst[name].shape == w.shape:
+            dst[name] = w.clone()
+        else:                                                     # first convolution: (out, channels, 3, 3)
+            new = torch.zeros_like(dst[name])
+            new[:, :w.shape[1]] = w
+            dst[name] = new
+    model.policy.load_state_dict(dst)
+    return old
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n-drones", type=int, default=3)
+    ap.add_argument("--swarm-reward", choices=["team", "marginal", "indep"], default="marginal")
+    ap.add_argument("--w-prox", type=float, default=0.0, help="penalty x share of the own view another drone also covers")
+    ap.add_argument("--no-others", action="store_true", help="drones do not observe where the others are")
+    ap.add_argument("--steps", type=int, default=3_000_000, help="drone steps (all drones together)")
+    ap.add_argument("--n-worlds", type=int, default=8, help="parallel worlds (x n-drones PPO slots)")
+    ap.add_argument("--n-steps", type=int, default=256)
+    ap.add_argument("--batch-size", type=int, default=1024)
+    ap.add_argument("--gamma", type=float, default=0.98)
+    ap.add_argument("--gae-lambda", type=float, default=0.95)
+    ap.add_argument("--ent-coef", type=float, default=0.01)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--size", type=int, default=128)
+    ap.add_argument("--max-steps", type=int, default=600)
+    ap.add_argument("--fire-every", type=float, default=1.0)
+    ap.add_argument("--new-rate", type=float, default=0.03)
+    ap.add_argument("--eval-new-rate", type=float, default=0.01)
+    ap.add_argument("--maps", default="rolling_hills,mountain_valley,dense_forest,farmland")
+    ap.add_argument("--test-maps", default="lake_shore,urban_interface")
+    ap.add_argument("--preset", choices=["v3", "v4", "v5", "v6"], default="v5")
+    ap.add_argument("--belief", action="store_true")
+    ap.add_argument("--conf-channel", action="store_true")
+    ap.add_argument("--wind", action="store_true")
+    ap.add_argument("--wind-obs", action="store_true")
+    ap.add_argument("--eval-episodes", type=int, default=30)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--init-from", default=None, help="single-drone (or swarm) model to start from")
+    ap.add_argument("--single-model", default=None,
+                    help="single-drone model for the 'copies' baseline (default: --init-from if it is one)")
+    ap.add_argument("--subproc", action="store_true")
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--out", default="runs/swarm")
+    args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    cores = len(os.sched_getaffinity(0))
+    torch.set_num_threads(max(1, min(4, cores)))
+
+    weights = dict(DEFAULT_W, **{"v3": V3_W, "v4": V4_W, "v5": V5_W, "v6": V5_W}[args.preset])
+    altitude = args.preset in ("v5", "v6")
+    if args.preset == "v6":
+        args.belief, args.conf_channel = True, True
+        weights["forget_on"] = "real"
+    if args.belief:
+        weights["belief"] = 1.0
+    core_kw = dict(size=args.size, max_steps=args.max_steps, fire_every=args.fire_every, new_rate=args.new_rate,
+                   weights=weights, altitude=altitude, conf_channel=args.conf_channel, wind=args.wind,
+                   wind_obs=args.wind_obs, n_drones=args.n_drones, swarm_reward=args.swarm_reward,
+                   w_prox=args.w_prox, others_channel=not args.no_others)
+    metrics = SWARM_METRICS + (ALT_METRICS if altitude else [])
+    print(f"Swarm | {args.n_drones} drones | reward {args.swarm_reward} | overlap penalty {args.w_prox} | "
+          f"others {'hidden' if args.no_others else 'observed'} | size {args.size} | {args.max_steps} steps | "
+          f"fire every {args.fire_every} | wind {'strong' if args.wind else 'light'} | weights {weights} | "
+          f"worlds {args.n_worlds} x {args.n_drones} drones x {args.n_steps} | cores {cores}", flush=True)
+
+    env = SwarmVecEnv(args.n_worlds, dict(core_kw, map_types=args.maps, end_on_loss=False), subproc=args.subproc,
+                      seed=args.seed)
+    env = VecNormalize(env, norm_obs=False, norm_reward=True, gamma=args.gamma)
+    policy_kwargs = dict(features_extractor_class=SmallCNN, features_extractor_kwargs=dict(features_dim=128),
+                         normalize_images=False)
+    ppo_kw = dict(n_steps=args.n_steps, batch_size=args.batch_size, n_epochs=4, gamma=args.gamma,
+                  gae_lambda=args.gae_lambda, learning_rate=args.lr, ent_coef=args.ent_coef)
+    single = None
+    if args.init_from:
+        c_old = PPO.load(args.init_from, device=args.device).observation_space.shape[0]
+        c_new = env.observation_space.shape[0]
+        if c_old == c_new:
+            model = PPO.load(args.init_from, env=env, device=args.device,
+                             custom_objects=dict(policy_kwargs=policy_kwargs, **ppo_kw))
+            print(f"starting from {args.init_from}", flush=True)
+        elif c_old + 1 == c_new:
+            model = PPO("CnnPolicy", env, seed=args.seed, verbose=0, device=args.device, policy_kwargs=policy_kwargs,
+                        **ppo_kw)
+            single = _load_adding_channel(model, args.init_from, args.device)
+            print(f"starting from {args.init_from} (other-drones channel added with zero weights)", flush=True)
+        else:
+            raise SystemExit(f"--init-from has {c_old} input channels, this swarm needs {c_new} (or {c_new - 1})")
+    else:
+        model = PPO("CnnPolicy", env, seed=args.seed, verbose=0, device=args.device, policy_kwargs=policy_kwargs,
+                    **ppo_kw)
+    if args.single_model:
+        single = PPO.load(args.single_model, device=args.device)
+    elif single is None and args.init_from:                       # the starting model, if it is a single-drone one
+        cand = PPO.load(args.init_from, device=args.device)
+        if cand.observation_space.shape[0] == env.observation_space.shape[0] - (0 if args.no_others else 1):
+            single = cand
+
+    eval_kw = dict(core_kw, map_types=args.maps, new_rate=args.eval_new_rate)
+    t0, log, done = time.time(), [], 0
+    chunk = max(args.steps // 8, env.num_envs * args.n_steps)
+    while done < args.steps:
+        model.learn(chunk, reset_num_timesteps=False)
+        done += chunk
+        model.save(os.path.join(args.out, "model"))
+        m = evaluate_swarm(SwarmPPO(model, True), range(2000, 2006), **eval_kw)
+        row = dict(steps=done, minutes=round((time.time() - t0) / 60, 1), **{k: float(np.mean(v)) for k, v in m.items()})
+        log.append(row)
+        print(f"[{row['minutes']:5.1f} min] {done:8d} steps  IoU={row['iou']:.3f}  foci found={row['foci_found']:.2f}  "
+              f"forgotten={row['forgotten']:.2f}  overlap={row['overlap']:.2f}  hover={row['hover_frac']:.2f}  "
+              f"seen={row['seen_frac']:.2f}  altitude low/med/high={row['alt_low']:.2f}/{row['alt_med']:.2f}/"
+              f"{row['alt_high']:.2f}  lost={row['lost']:.2f}", flush=True)
+    if args.steps > 0:
+        model.save(os.path.join(args.out, "model"))
+    train_min = round((time.time() - t0) / 60, 1)
+
+    seeds = range(5000, 5000 + args.eval_episodes)
+    pols = [("random", SwarmRandom()), ("lawnmower", SwarmLawnmower()), ("greedy", SwarmGreedy())]
+    if single is not None:
+        pols.append(("copies", SwarmPPO(single, True, single=True)))
+    pols += [("ppo", SwarmPPO(model, True)), ("ppo_stoch", SwarmPPO(model, False))]
+    final = {}
+    for split, maps in [("train_maps", args.maps), ("unseen_maps", args.test_maps)]:
+        kw = dict(eval_kw, map_types=maps)
+        final[split] = {name: evaluate_swarm(pol, seeds, **kw) for name, pol in pols}
+
+    bases = [b for b in ("random", "lawnmower", "greedy", "copies") if b in final["train_maps"]]
+    lines = [f"Swarm of {args.n_drones} drones sharing one confidence map, one shared policy. Reward: "
+             f"{args.swarm_reward}, overlap penalty {args.w_prox}, other drones "
+             f"{'hidden' if args.no_others else 'observed'}. Size {args.size}, {args.max_steps} steps, fire every "
+             f"{args.fire_every}, wind {'strong' if args.wind else 'light'}, new fire rate {args.eval_new_rate}, "
+             f"{args.eval_episodes} missions per cell (seeds {seeds[0]}-{seeds[-1]}), mean +- 95% interval. IoU of the "
+             f"shared map with the real fire. Overlap = mean share of a drone's view also covered by another drone. "
+             f"Baselines: lawnmower in N strips, greedy with task allocation (each drone takes a different fire), "
+             f"copies = the single-drone model on every drone (no coordination). Altitude / hover / lost are per drone.",
+             ""]
+    for split, res in final.items():
+        lines += [f"### {split}", "", "| Policy | " + " | ".join(HEADERS[k] for k in metrics) + " |",
+                  "| --- " * (len(metrics) + 1) + "|"]
+        for name, r in res.items():
+            lines.append(f"| {name} | " + " | ".join(f"{np.mean(r[k]):.3f} +- {ci(r[k]):.3f}" if k in FRACTION
+                                                      else f"{np.mean(r[k]):.0f} +- {ci(r[k]):.0f}" for k in metrics) + " |")
+        lines += ["", "Paired IoU difference (PPO - baseline, same missions; positive = PPO better):", "",
+                  "| Policy | " + " | ".join(f"vs {b}" for b in bases) + " |", "| --- " * (len(bases) + 1) + "|"]
+        for name in ("ppo", "ppo_stoch"):
+            cells = []
+            for b in bases:
+                d = np.asarray(res[name]["iou"]) - np.asarray(res[b]["iou"])
+                cells.append(f"{d.mean():+.3f} +- {ci(d):.3f}")
+            lines.append(f"| {name} | " + " | ".join(cells) + " |")
+        lines.append("")
+    text = "\n".join(lines)
+    print("\n" + text, flush=True)
+    with open(os.path.join(args.out, "summary.md"), "w") as f:
+        f.write(text + "\n")
+    with open(os.path.join(args.out, "results.json"), "w") as f:
+        json.dump({"args": vars(args), "train_minutes": train_min, "curve": log, "final": final}, f, indent=1)
+
+
+if __name__ == "__main__":
+    main()

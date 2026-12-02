@@ -1,0 +1,397 @@
+"""
+Strategy A with a swarm (2 Dec 2026): N drones share one confidence map of the fire (poc.py, v5 "conf" version).
+
+Design (literature in the project notes, section 5):
+  - One shared map, as if the drones talk to each other (Julian & Kochenderfer 2019, belief-based approach): every
+    drone's look updates the same confidence map B / L and the same "last seen" ages.
+  - One policy for all drones (parameter sharing; Julian & Kochenderfer; "copy the single controller" = MSTA,
+    Viseras et al. 2021; independent PPO, de Witt et al. 2020). Each drone gets its own egocentric observation
+    (the single-drone channels) plus one more channel: where the OTHER drones are looking (2x pooled view
+    footprints), so it can spread out.
+  - Rewards (swarm_reward):
+      "team"      every drone gets the whole team's gain (all drones' corrections and age gains); no competition,
+                  but a drone cannot tell what it did itself (Julian & Kochenderfer: "credit for all updated cells").
+      "indep"     each drone gets what its look would have added if it had looked alone (before the others this
+                  step): two drones on the same spot are both paid in full, nothing discourages overlapping. The
+                  "no coordination" reference; with w_prox it is the overlap penalty alone.
+      "marginal"  each drone gets only what ITS look added to the shared map: the drones look one after the
+                  other in a rotating order, so a cell another drone already refreshed this step gives nothing.
+                  Looking at fire nobody watches pays; sitting on top of another drone pays nothing (a difference
+                  reward: team result with me minus team result without me, Agogino & Tumer; Yanes Luis et al.
+                  2025 split a cell's reward between the agents that cover it).
+    plus, for every drone, the shared terms of the single drone (map accuracy, forgotten-fire cost) and its own heat
+    damage, and optionally w_prox x (share of its view that another drone also covers) as a penalty for overlapping
+    (Julian & Kochenderfer: small proximity penalty with more than two aircraft).
+  - Single-drone behaviour is the poc.py code: PoCSwarm swaps each drone's state (position, altitude, health) in
+    and runs the same move / look / observe code.
+
+Training (train_swarm.py): every drone of every world is one slot of an SB3 VecEnv (SwarmVecEnv), so plain PPO
+trains the shared policy on all drones' experience.
+"""
+import numpy as np
+import gymnasium as gym
+from gymnasium import spaces
+from stable_baselines3.common.vec_env import VecEnv, SubprocVecEnv, DummyVecEnv
+
+from poc import (PoCCore, MOVES, MOVE, HOVER, UP, DOWN, HEAT, DMG_RATE, OBS, R, R_ALT, Lawnmower, step_towards,
+                 E_, W_, N_, S_)
+
+
+class PoCSwarm(PoCCore):
+    def __init__(self, n_drones=3, swarm_reward="marginal", w_prox=0.0, others_channel=True, **kw):
+        super().__init__(**kw)
+        assert swarm_reward in ("team", "marginal", "indep")
+        self.n_drones, self.swarm_reward, self.w_prox = n_drones, swarm_reward, w_prox
+        self.others_channel = others_channel
+        self.n_ch_single = self.n_ch
+        self.n_ch = self.n_ch + (1 if others_channel else 0)
+
+    # ------------------------------------------------------------------ per-drone state
+    def _load(self, i):
+        d = self.drones[i]
+        self.pos, self.alt, self.health, self.alive, self.prev_dir = d["pos"], d["alt"], d["health"], d["alive"], d["prev_dir"]
+
+    def _store(self, i):
+        self.drones[i].update(pos=self.pos.copy(), alt=self.alt, health=self.health, alive=self.alive,
+                              prev_dir=self.prev_dir)
+
+    def reset(self, seed=None):
+        super().reset(seed)                                       # world, shared map, counters (one look at start)
+        n, N = self.size, self.n_drones
+        xs = [int(round(n * (k + 1) / (N + 1))) for k in range(N)]  # spread along the bottom edge
+        self.drones = [dict(pos=np.array([x, n - 2]), alt=1, health=1.0, alive=True, prev_dir=None) for x in xs]
+        self.drone_alt_steps = np.zeros((N, 3))
+        self.overlap_sum = 0.0
+        for i in range(N):
+            self._load(i)
+            self._sense()
+            self._store(i)
+        self._load(0)
+        self.order = 0
+        return self
+
+    _SNAP = ("B", "L", "det_ever", "burnt_known", "seen", "last_seen")
+
+    def _snapshot(self):
+        return ({k: getattr(self, k).copy() for k in self._SNAP}, [f[:] for f in self.foci], self.t_first,
+                self.gap_sum, self.gap_n, self.sense_rng.bit_generator.state)
+
+    def _restore(self, snap):
+        arrays, foci, self.t_first, self.gap_sum, self.gap_n, rng_state = snap
+        for k, v in arrays.items():
+            setattr(self, k, v)
+        self.foci = foci
+        self.sense_rng.bit_generator.state = rng_state
+
+    def _views(self):
+        out = []
+        for d in self.drones:
+            x, y = d["pos"]
+            r = R_ALT[d["alt"]] if self.altitude else R
+            out.append((max(0, y - r), min(self.size, y + r + 1), max(0, x - r), min(self.size, x + r + 1), d["alive"]))
+        return out
+
+    def _overlap(self, views):
+        """Share of each drone's view that at least one other drone also covers."""
+        n = self.size
+        cover = np.zeros((len(views), n, n), dtype=bool)
+        for k, (y0, y1, x0, x1, alive) in enumerate(views):
+            if alive:
+                cover[k, y0:y1, x0:x1] = True
+        tot = cover.sum(axis=0)
+        out = np.zeros(len(views))
+        for k, (y0, y1, x0, x1, alive) in enumerate(views):
+            if alive:
+                out[k] = float((tot[y0:y1, x0:x1] > 1).mean())
+        return out
+
+    def step(self, actions):
+        """actions: one action per drone. Returns (rewards per drone, done, parts per drone)."""
+        w, wt, n, N = self.world, self.w, self.size, self.n_drones
+        rev = np.zeros(N)
+        for i in range(N):                                        # 1) every drone moves
+            self._load(i)
+            a = int(actions[i]) if self.alive else HOVER
+            if a in (UP, DOWN):
+                self.alt = int(np.clip(self.alt + (1 if a == UP else -1), 0, 2))
+                dx, dy = 0, 0
+            else:
+                dx, dy = MOVES[a]
+                old = self.pos.copy()
+                self.pos = np.clip(self.pos + MOVE * np.array([dx, dy]), 0, n - 1)
+                self.hover += int((self.pos == old).all())
+            if (dx, dy) != (0, 0):
+                self.moves += 1
+                if self.prev_dir is not None and (dx, dy) == (-self.prev_dir[0], -self.prev_dir[1]):
+                    rev[i] = 1
+                    self.reversals += 1
+                self.prev_dir = (dx, dy)
+            self._store(i)
+        self.t += 1                                               # 2) the fire advances once
+        self._fire_acc += 1.0 / self.fire_every
+        while self._fire_acc >= 1.0 - 1e-9:
+            self._fire_acc -= 1.0
+            before = self.F_ever.copy()
+            w.step()
+            self.F_ever |= w.burning
+            self._track_foci(before)
+        fix, age_r, dmg, lost = np.zeros(N), np.zeros(N), np.zeros(N), np.zeros(N)
+        order = [(self.order + k) % N for k in range(N)]          # 3) drones look one after the other (rotating)
+        self.order = (self.order + 1) % N
+        if self.swarm_reward == "indep":                          # credit as if each drone looked alone
+            fix_alone, age_alone = np.zeros(N), np.zeros(N)
+            for i in range(N):
+                self._load(i)
+                if self.alive:
+                    snap = self._snapshot()
+                    fix_alone[i], _, age_alone[i], _ = self._sense()
+                    self._restore(snap)
+        for i in order:
+            self._load(i)
+            if self.alive:
+                self.alt_steps[self.alt] += 1
+                self.drone_alt_steps[i, self.alt] += 1
+                f, _nov, a_r, dwell = self._sense()
+                fix[i], age_r[i] = f, a_r
+                self.dwell += int(dwell)
+                if self.altitude and self.alt == 0:
+                    x, y = self.pos
+                    heat = (w.intensity * w.burning)[max(0, y - 1):y + 2, max(0, x - 1):x + 2].max()
+                    if heat > HEAT:
+                        dmg[i] = min(self.health, DMG_RATE * float(heat))
+                        self.health -= dmg[i]
+                        self.damage_sum += dmg[i]
+                        if self.health <= 1e-9:
+                            self.alive, lost[i] = False, 1
+            self._store(i)
+        self._load(0)
+        overlap = self._overlap(self._views())
+        self.overlap_sum += float(overlap[[d["alive"] for d in self.drones]].mean()) if any(d["alive"] for d in self.drones) else 0.0
+        acc = self.acc()                                          # 4) shared terms
+        if w.burning.any():
+            self.fire_age_sum += float(np.minimum(60, self.t - self.last_seen[w.burning]).mean())
+            self.fire_steps += 1
+        forgotten = self._forgotten()
+        z = max(float(w.burning.sum()), wt["z_min"])
+        if self.swarm_reward == "team":
+            fix_c, age_c = np.full(N, fix.sum()), np.full(N, age_r.sum())
+        elif self.swarm_reward == "indep":
+            fix_c, age_c = fix_alone, age_alone
+        else:
+            fix_c, age_c = fix, age_r
+        r = (wt["acc"] * acc + wt["fix"] * fix_c / z + wt["age"] * age_c - wt["rev"] * rev - wt["forget"] * forgotten
+             - wt["dmg"] * dmg - wt["loss"] * lost - self.w_prox * overlap)
+        self.acc_sum += acc
+        parts = [dict(acc=acc, fix=fix_c[i] / z, age=age_c[i], rev=rev[i], forget=forgotten, dmg=dmg[i],
+                      loss=lost[i], overlap=overlap[i]) for i in range(N)]
+        done = self.t >= self.max_steps or (self.end_on_loss and not any(d["alive"] for d in self.drones))
+        return r, done, parts
+
+    def _others_map(self, i):
+        n, f = self.size, self.size // OBS
+        m = np.zeros((n, n), dtype=np.float32)
+        for k, (y0, y1, x0, x1, alive) in enumerate(self._views()):
+            if k != i and alive:
+                m[y0:y1, x0:x1] = 1.0
+        return m.reshape(OBS, f, OBS, f).mean(axis=(1, 3))
+
+    def observe_drone(self, i, single=False):
+        """Observation of drone i. single=True: only the single-drone channels (to run a single-drone model)."""
+        self._load(i)
+        n_ch, self.n_ch = self.n_ch, self.n_ch_single             # PoCCore.observe sizes its array by n_ch
+        try:
+            o = PoCCore.observe(self)
+        finally:
+            self.n_ch = n_ch
+        if single or not self.others_channel:
+            return o
+        return np.concatenate([o, self._others_map(i)[None]], axis=0)
+
+    def observe(self):
+        return np.stack([self.observe_drone(i) for i in range(self.n_drones)])
+
+    def metrics(self):
+        m = super().metrics()
+        T, N = max(self.t, 1), self.n_drones
+        m.update(hover_frac=self.hover / (T * N),
+                 alt_low=self.alt_steps[0] / (T * N), alt_med=self.alt_steps[1] / (T * N),
+                 alt_high=self.alt_steps[2] / (T * N), dwell_frac=self.dwell / (T * N),
+                 lost=float(np.mean([not d["alive"] for d in self.drones])),
+                 overlap=self.overlap_sum / T)
+        return m
+
+
+# ---------------------------------------------------------------------- gym / vec env
+class SwarmWorldEnv(gym.Env):
+    """One world with N drones; observation (N, C, 32, 32), action one per drone, reward one per drone."""
+
+    def __init__(self, **kw):
+        self.core = PoCSwarm(**kw)
+        N, C = self.core.n_drones, self.core.n_ch
+        self.observation_space = spaces.Box(0.0, 1.0, (N, C, OBS, OBS), np.float32)
+        self.action_space = spaces.MultiDiscrete([self.core.n_actions] * N)
+
+    def reset(self, seed=None, options=None):
+        self.core.reset(seed=None if seed is None else int(seed))
+        return self.core.observe(), {}
+
+    def step(self, action):
+        r, done, parts = self.core.step(action)
+        info = dict(parts=parts, rewards=np.asarray(r, dtype=np.float32))   # SB3 vec envs carry one scalar reward
+        if done:
+            info["episode_metrics"] = self.core.metrics()
+        return self.core.observe(), float(np.sum(r)), False, done, info
+
+
+class SwarmVecEnv(VecEnv):
+    """Every drone of every world is one slot: PPO sees n_worlds x N single-drone environments sharing one policy.
+    All drones of a world end their episode together."""
+
+    def __init__(self, n_worlds, env_kwargs, subproc=True, seed=0):
+        fns = [(lambda k=k: SwarmWorldEnv(**env_kwargs)) for k in range(n_worlds)]
+        self.venv = SubprocVecEnv(fns) if subproc else DummyVecEnv(fns)
+        self.venv.seed(seed)
+        N, C, H, W = self.venv.observation_space.shape
+        self.N, self.n_worlds = N, n_worlds
+        n_act = int(self.venv.action_space.nvec[0])
+        super().__init__(n_worlds * N, spaces.Box(0.0, 1.0, (C, H, W), np.float32), spaces.Discrete(n_act))
+
+    def reset(self):
+        return self.venv.reset().reshape(self.num_envs, *self.observation_space.shape)
+
+    def step_async(self, actions):
+        self.venv.step_async(np.asarray(actions).reshape(self.n_worlds, self.N))
+
+    def step_wait(self):
+        obs, rew, dones, infos = self.venv.step_wait()
+        obs = obs.reshape(self.num_envs, *self.observation_space.shape)
+        rew = np.concatenate([info["rewards"] for info in infos]).astype(np.float32)
+        dones_f = np.repeat(dones, self.N)
+        infos_f = []
+        for k, info in enumerate(infos):
+            for i in range(self.N):
+                d = {key: v for key, v in info.items() if key not in ("terminal_observation", "parts", "rewards")}
+                d.update(info.get("parts", [{}] * self.N)[i])
+                if "terminal_observation" in info:
+                    d["terminal_observation"] = info["terminal_observation"][i]
+                infos_f.append(d)
+        return obs, rew, dones_f, infos_f
+
+    def close(self):
+        self.venv.close()
+
+    def get_attr(self, attr_name, indices=None):
+        return [getattr(self, attr_name)] * self.num_envs
+
+    def set_attr(self, attr_name, value, indices=None):
+        pass
+
+    def env_method(self, method_name, *args, indices=None, **kw):
+        return [None] * self.num_envs
+
+    def env_is_wrapped(self, wrapper_class, indices=None):
+        return [False] * self.num_envs
+
+    def seed(self, seed=None):
+        return self.venv.seed(seed)
+
+
+# ---------------------------------------------------------------------- swarm policies (evaluation)
+class SwarmPPO:
+    """The shared policy drives every drone. single=True: a single-drone model copied to every drone (it does not
+    see the other drones; MSTA in Viseras et al.)."""
+
+    def __init__(self, model, deterministic=True, single=False):
+        self.model, self.det, self.single = model, deterministic, single
+
+    def reset(self, core):
+        pass
+
+    def act(self, core):
+        obs = np.stack([core.observe_drone(i, single=self.single) for i in range(core.n_drones)])
+        a, _ = self.model.predict(obs, deterministic=self.det)
+        return [int(x) for x in a]
+
+
+class SwarmRandom:
+    def reset(self, core):
+        self.rng = np.random.default_rng(12345)
+
+    def act(self, core):
+        return [int(self.rng.integers(core.n_actions)) for _ in range(core.n_drones)]
+
+
+class SwarmLawnmower:
+    """The map is cut into N vertical strips; each drone sweeps its own strip (medium altitude)."""
+
+    def reset(self, core):
+        n, N, lane = core.size, core.n_drones, 2 * R + 1
+        self.wps, self.k = [], [0] * N
+        for i in range(N):
+            a, b = n * i // N, n * (i + 1) // N
+            xs = list(range(a + R, b, lane)) or [(a + b) // 2]
+            wp = []
+            for j, x in enumerate(xs):
+                ys = (n - 1 - R, R) if j % 2 == 0 else (R, n - 1 - R)
+                wp += [(x, ys[0]), (x, ys[1])]
+            self.wps.append(wp)
+
+    def act(self, core):
+        out = []
+        for i, d in enumerate(core.drones):
+            a = HOVER
+            for _ in range(len(self.wps[i])):
+                tx, ty = self.wps[i][self.k[i]]
+                if abs(d["pos"][0] - tx) <= 1 and abs(d["pos"][1] - ty) <= 1:
+                    self.k[i] = (self.k[i] + 1) % len(self.wps[i])
+                else:
+                    a = step_towards(d["pos"], (tx, ty))
+                    break
+            out.append(a)
+        return out
+
+
+class SwarmGreedy:
+    """Greedy with task allocation: each drone goes to the known burning cell seen longest ago that no other drone
+    has claimed (claims are cells within 2R of a target already taken); with no free target it sweeps its own
+    strip. Medium altitude."""
+
+    def reset(self, core):
+        self.sweep = SwarmLawnmower()
+        self.sweep.reset(core)
+
+    def act(self, core):
+        sweep = self.sweep.act(core)
+        out = []
+        if not core.B.any():
+            return sweep
+        ys, xs = np.nonzero(core.B)
+        age = core.t - core.last_seen[ys, xs]
+        claimed = []
+        for i, d in enumerate(core.drones):
+            free = np.ones(len(xs), dtype=bool)
+            for cx, cy in claimed:
+                free &= (np.abs(xs - cx) > 2 * R) | (np.abs(ys - cy) > 2 * R)
+            if not free.any():
+                out.append(sweep[i])
+                continue
+            dist = np.abs(xs - d["pos"][0]) + np.abs(ys - d["pos"][1])
+            idx = np.nonzero(free)[0]
+            k = idx[np.lexsort((dist[idx], -age[idx]))[0]]
+            claimed.append((xs[k], ys[k]))
+            out.append(step_towards(d["pos"], (xs[k], ys[k])))
+        return out
+
+
+def evaluate_swarm(policy, seeds, **core_kw):
+    core = PoCSwarm(**core_kw)
+    out = {}
+    for s in seeds:
+        core.reset(seed=s)
+        policy.reset(core)
+        done = False
+        while not done:
+            _, done, _ = core.step(policy.act(core))
+        for k, v in core.metrics().items():
+            out.setdefault(k, []).append(float(v))
+    return out
