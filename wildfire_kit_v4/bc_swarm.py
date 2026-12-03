@@ -77,6 +77,7 @@ def main():
     ap.add_argument("--wind-obs", action="store_true")
     ap.add_argument("--fire-age-obs", action="store_true")
     ap.add_argument("--others-trail", action="store_true")
+    ap.add_argument("--agent-id", action="store_true", help="extra channel: the drone's index (greedy assigns by order)")
     ap.add_argument("--no-others", action="store_true")
     ap.add_argument("--blur", type=float, default=0.0)
     ap.add_argument("--expert-missions", type=int, default=24, help="round 0: missions flown by greedy")
@@ -89,6 +90,7 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--workers", type=int, default=0, help="parallel missions (0 = all cores)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--mission-seed", type=int, default=10000, help="first mission seed (held-out mission: this - 1)")
     ap.add_argument("--init-from", default=None, help="start the network from this model (fewer channels: zeros)")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--out", default="runs/v2_bc")
@@ -111,7 +113,7 @@ def main():
                    weights=weights, altitude=altitude, conf_channel=args.conf_channel, wind=args.wind,
                    wind_obs=args.wind_obs, n_drones=args.n_drones, swarm_reward="indep",
                    others_channel=not args.no_others, fire_age_obs=args.fire_age_obs,
-                   others_trail=args.others_trail, map_types=args.maps)
+                   others_trail=args.others_trail, agent_id=args.agent_id, map_types=args.maps)
 
     ctx = get_context("fork")                                     # workers forked before torch does any work here
     pool = ctx.Pool(workers)
@@ -142,9 +144,9 @@ def main():
     held = None                                                   # held-out greedy mission for the accuracy
     X, Y, log, t0 = [], [], [], time.time()
     betas = [float(b) for b in args.betas.split(",")]
-    seed = 10000
+    seed = args.mission_seed
     try:
-        held = pool.map(_rollout, [(9999, core_kw, None, 1.0, args.keep_every)])[0]
+        held = pool.map(_rollout, [(args.mission_seed - 1, core_kw, None, 1.0, args.keep_every)])[0]
         for rnd in range(args.dagger_rounds + 1):
             if rnd == 0:
                 jobs = [(seed + k, core_kw, None, 1.0, args.keep_every) for k in range(args.expert_missions)]

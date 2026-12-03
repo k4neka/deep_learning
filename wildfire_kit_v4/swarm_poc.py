@@ -39,7 +39,20 @@ Options added after greedy flying high beat the swarm (2 Dec 2026, "v2"; all off
     cells; this shows directly which known fire nobody has looked at for a while (what greedy goes to).
   - others_trail: one more channel: where each other drone was over its last TRAIL steps (newest = 1, fading), so a
     drone can see where the others are heading, not only where they are (greedy hands out fires; ours cannot talk).
-  Channel order: single-drone channels, other drones, fire age, trails (new channels last, so an older model can be
+  - w_ghost (3 Dec 2026, "v3"): burnt-out fire still on the map. Each step every drone pays w_ghost x (cells the
+    map shows burning that no longer burn) / z, the same z as the fix credit (burning cells, at least z_min); on 6
+    test missions such cells were 13% of the map's errors-plus-hits, against 44% for missed fire. The drone whose look
+    clears them also gets w_ghost x GHOST_CREDIT x (drop of that value caused by its own look), so the drone that
+    goes back to check knows it was its look that helped (like w_refresh).
+  - voronoi (3 Dec 2026, only with swarm_reward="indep"): spatial ownership (Voronoi regions, as in classic coverage
+    control and region-conditioned multi-UAV planning). A drone's own fix / age credit counts in full only for the
+    share of its view that is closer to it than to any other drone (cells at equal distance are shared); the rest
+    counts x voronoi (0 = only own region pays). Two drones on top of each other then each get half, so one of them
+    gains by moving away. None = off.
+  - agent_id: one more channel, constant = drone index / (N - 1). With one shared network the drones otherwise cannot
+    tell themselves apart (usual remedy in parameter-shared multi-agent RL, e.g. MAPPO); greedy's task allocation
+    also depends on drone order, which the imitation can then copy.
+  Channel order: single-drone channels, other drones, fire age, trails, drone id (new channels last, so an older model can be
   loaded with zero weights on them).
 
 Training (train_swarm.py): every drone of every world is one slot of an SB3 VecEnv (SwarmVecEnv), so plain PPO
@@ -54,19 +67,24 @@ from poc import (PoCCore, MOVES, MOVE, HOVER, UP, DOWN, HEAT, DMG_RATE, OBS, R, 
                  step_towards, E_, W_, N_, S_)
 
 TRAIL = 12                                                        # steps of the other drones' trails (others_trail)
+GHOST_CREDIT = 10.0                                               # own credit for clearing burnt-out fire (w_ghost)
 
 
 class PoCSwarm(PoCCore):
     def __init__(self, n_drones=3, swarm_reward="marginal", w_prox=0.0, others_channel=True, team_spirit=0.0,
-                 w_refresh=0.0, fire_age_obs=False, others_trail=False, **kw):
+                 w_refresh=0.0, fire_age_obs=False, others_trail=False, w_ghost=0.0, voronoi=None, agent_id=False,
+                 **kw):
         super().__init__(**kw)
         assert swarm_reward in ("team", "marginal", "indep")
         self.n_drones, self.swarm_reward, self.w_prox = n_drones, swarm_reward, w_prox
         self.others_channel = others_channel
         self.team_spirit = team_spirit
         self.w_refresh, self.fire_age_obs, self.others_trail = w_refresh, fire_age_obs, others_trail
+        self.w_ghost, self.voronoi, self.agent_id = w_ghost, voronoi, agent_id
+        assert voronoi is None or swarm_reward == "indep", "voronoi works on the indep credit"
         self.n_ch_single = self.n_ch
-        self.n_ch = self.n_ch + (1 if others_channel else 0) + (1 if fire_age_obs else 0) + (1 if others_trail else 0)
+        self.n_ch = (self.n_ch + (1 if others_channel else 0) + (1 if fire_age_obs else 0) + (1 if others_trail else 0)
+                     + (1 if agent_id else 0))
 
     # ------------------------------------------------------------------ per-drone state
     def _load(self, i):
@@ -170,7 +188,11 @@ class PoCSwarm(PoCCore):
                     snap = self._snapshot()
                     fix_alone[i], _, age_alone[i], _ = self._sense()
                     self._restore(snap)
-        refresh = np.zeros(N)
+            if self.voronoi is not None:
+                own = self._own_share()
+                k = own + self.voronoi * (1.0 - own)
+                fix_alone, age_alone = fix_alone * k, age_alone * k
+        refresh, cleared = np.zeros(N), np.zeros(N)
         for i in order:
             self._load(i)
             if self.alive:
@@ -178,9 +200,13 @@ class PoCSwarm(PoCCore):
                 self.drone_alt_steps[i, self.alt] += 1
                 if self.w_refresh:
                     before = self._forget_value()
+                if self.w_ghost:
+                    g_before = self._ghost_value()
                 f, _nov, a_r, dwell = self._sense()
                 if self.w_refresh:
                     refresh[i] = before - self._forget_value()
+                if self.w_ghost:
+                    cleared[i] = g_before - self._ghost_value()
                 fix[i], age_r[i] = f, a_r
                 self.dwell += int(dwell)
                 if self.altitude and self.alt == 0:
@@ -210,11 +236,16 @@ class PoCSwarm(PoCCore):
             fix_c, age_c = fix, age_r
         r = (wt["acc"] * acc + wt["fix"] * fix_c / z + wt["age"] * age_c - wt["rev"] * rev - wt["forget"] * forgotten
              - wt["dmg"] * dmg - wt["loss"] * lost - self.w_prox * overlap + self.w_refresh * refresh)
+        ghost = 0.0
+        if self.w_ghost:
+            ghost = self._ghost_value()
+            r = r - self.w_ghost * ghost + self.w_ghost * GHOST_CREDIT * cleared
         if self.team_spirit:
             r = (1.0 - self.team_spirit) * r + self.team_spirit * r.mean()
         self.acc_sum += acc
         parts = [dict(acc=acc, fix=fix_c[i] / z, age=age_c[i], rev=rev[i], forget=forgotten, dmg=dmg[i],
-                      loss=lost[i], overlap=overlap[i], refresh=refresh[i]) for i in range(N)]
+                      loss=lost[i], overlap=overlap[i], refresh=refresh[i], ghost=ghost, cleared=cleared[i])
+                 for i in range(N)]
         done = self.t >= self.max_steps or (self.end_on_loss and not any(d["alive"] for d in self.drones))
         return r, done, parts
 
@@ -225,6 +256,26 @@ class PoCSwarm(PoCCore):
             return 0.0
         age = np.minimum(AGE_CAP, self.t - self.last_seen[self.B])
         return float(np.minimum(1.0, age / self.w["t_forget"]).mean())
+
+    def _own_share(self):
+        """Per drone: share of its view closer to it than to any other living drone (ties shared equally)."""
+        N = self.n_drones
+        pos = np.array([d["pos"] for d in self.drones], dtype=float)
+        alive = np.array([d["alive"] for d in self.drones])
+        out = np.ones(N)
+        for i, (y0, y1, x0, x1, a) in enumerate(self._views()):
+            if not a:
+                continue
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            d = np.stack([np.where(alive[k], (xx - pos[k, 0]) ** 2 + (yy - pos[k, 1]) ** 2, np.inf) for k in range(N)])
+            near = d == d.min(axis=0)
+            out[i] = float((near[i] / near.sum(axis=0)).mean())
+        return out
+
+    def _ghost_value(self):
+        """Cells the shared map shows burning that do not burn (any more), over z (as the fix credit)."""
+        z = max(float(self.world.burning.sum()), self.w["z_min"])
+        return float((self.B & ~self.world.burning).sum()) / z
 
     def _others_map(self, i):
         n, f = self.size, self.size // OBS
@@ -269,6 +320,8 @@ class PoCSwarm(PoCCore):
             extra.append(self._fire_age_map())
         if self.others_trail:
             extra.append(self._trail_map(i))
+        if self.agent_id:
+            extra.append(np.full((OBS, OBS), i / max(1, self.n_drones - 1), dtype=np.float32))
         if not extra:
             return o
         return np.concatenate([o, np.stack(extra)], axis=0)

@@ -15,6 +15,12 @@ known fire), --fire-age-obs and --others-trail (two more input channels), --crit
 the value head, for a start model whose critic does not match the reward, e.g. one imitating greedy: bc_swarm.py).
 --init-from accepts a model with fewer input channels than the swarm needs: the missing ones (always the last) get
 zero weights. With --n-drones 1 --no-others the same evaluation compares the single-drone model with greedy.
+
+v3 options (3 Dec 2026; off by default): --w-acc sets the reward weight of the map's IoU with the real fire at each
+step (the evaluated IoU is exactly the mean of that over the mission; the presets give it 0.3 next to the proxies
+fix / age / forgetting). --keep-best checks the model after each of --chunks pieces of training on --val-episodes
+validation missions (training maps, seeds 3000+, sampled actions; never the test seeds 5000+) and evaluates the best
+of these checkpoints at the end instead of the last one (saved as model.zip; the last one as last_model.zip).
 """
 import argparse
 import json
@@ -93,6 +99,15 @@ def main():
                     help="each drone's own credit x the drop of the forgotten-fire value its look caused")
     ap.add_argument("--fire-age-obs", action="store_true", help="extra channel: age of the stalest known fire per block")
     ap.add_argument("--others-trail", action="store_true", help="extra channel: the other drones' recent trails")
+    ap.add_argument("--w-acc", type=float, default=None, help="reward weight of the per-step IoU (preset: 0.3)")
+    ap.add_argument("--w-ghost", type=float, default=0.0,
+                    help="penalty x burnt-out fire still on the map, plus own credit for clearing it")
+    ap.add_argument("--voronoi", type=float, default=None,
+                    help="indep credit outside the drone's own Voronoi region counts x this (0 = only own region)")
+    ap.add_argument("--agent-id", action="store_true", help="extra channel: the drone's index")
+    ap.add_argument("--keep-best", action="store_true", help="evaluate the best validation checkpoint, not the last")
+    ap.add_argument("--val-episodes", type=int, default=12, help="validation missions per check (--keep-best)")
+    ap.add_argument("--chunks", type=int, default=8, help="training pieces; the model is checked after each")
     ap.add_argument("--critic-warmup", type=int, default=0,
                     help="drone steps that train only the value head before normal training (not counted in --steps)")
     ap.add_argument("--blur", type=float, default=0.0,
@@ -118,12 +133,15 @@ def main():
     if args.belief:
         weights["belief"] = 1.0
     weights["blur"] = args.blur
+    if args.w_acc is not None:
+        weights["acc"] = args.w_acc
     core_kw = dict(size=args.size, max_steps=args.max_steps, fire_every=args.fire_every, new_rate=args.new_rate,
                    weights=weights, altitude=altitude, conf_channel=args.conf_channel, wind=args.wind,
                    wind_obs=args.wind_obs, n_drones=args.n_drones, swarm_reward=args.swarm_reward,
                    w_prox=args.w_prox, others_channel=not args.no_others, team_spirit=args.team_spirit,
-                   w_refresh=args.w_refresh, fire_age_obs=args.fire_age_obs, others_trail=args.others_trail)
-    n_extra = (0 if args.no_others else 1) + int(args.fire_age_obs) + int(args.others_trail)
+                   w_refresh=args.w_refresh, fire_age_obs=args.fire_age_obs, others_trail=args.others_trail,
+                   w_ghost=args.w_ghost, voronoi=args.voronoi, agent_id=args.agent_id)
+    n_extra = (0 if args.no_others else 1) + int(args.fire_age_obs) + int(args.others_trail) + int(args.agent_id)
     metrics = SWARM_METRICS + (ALT_METRICS if altitude else [])
     print(f"Swarm | {args.n_drones} drones | reward {args.swarm_reward} | overlap penalty {args.w_prox} | "
           f"others {'hidden' if args.no_others else 'observed'} | team spirit {args.team_spirit} | "
@@ -176,13 +194,24 @@ def main():
         m = evaluate_swarm(SwarmPPO(model, True), range(2000, 2006), **eval_kw)
         print(f"[{(time.time() - t0) / 60:5.1f} min] critic warm-up {args.critic_warmup} steps done (policy unchanged)  "
               f"IoU={np.mean(m['iou']):.3f}", flush=True)
-    chunk = max(args.steps // 8, env.num_envs * args.n_steps)
+    chunk = max(args.steps // max(1, args.chunks), env.num_envs * args.n_steps)
+    best, best_steps = -1.0, None
+    val_seeds = range(3000, 3000 + args.val_episodes)
     while done < args.steps:
         model.learn(chunk, reset_num_timesteps=False)
         done += chunk
         model.save(os.path.join(args.out, "model"))
         m = evaluate_swarm(SwarmPPO(model, True), range(2000, 2006), **eval_kw)
         row = dict(steps=done, minutes=round((time.time() - t0) / 60, 1), **{k: float(np.mean(v)) for k, v in m.items()})
+        if args.keep_best:
+            torch.manual_seed(0)
+            v = float(np.mean(evaluate_swarm(SwarmPPO(model, False), val_seeds, **eval_kw)["iou"]))
+            row["val_iou"] = v
+            if v > best:
+                best, best_steps = v, done
+                model.save(os.path.join(args.out, "best_model"))
+            print(f"            validation IoU (sampled, {args.val_episodes} missions) {v:.3f}  best {best:.3f} "
+                  f"at {best_steps} steps", flush=True)
         log.append(row)
         print(f"[{row['minutes']:5.1f} min] {done:8d} steps  IoU={row['iou']:.3f}  foci found={row['foci_found']:.2f}  "
               f"forgotten={row['forgotten']:.2f}  overlap={row['overlap']:.2f}  hover={row['hover_frac']:.2f}  "
@@ -190,6 +219,11 @@ def main():
               f"{row['alt_high']:.2f}  lost={row['lost']:.2f}", flush=True)
     if args.steps > 0:
         model.save(os.path.join(args.out, "model"))
+        if args.keep_best and best_steps is not None:
+            model.save(os.path.join(args.out, "last_model"))
+            model = PPO.load(os.path.join(args.out, "best_model"), device=args.device)
+            model.save(os.path.join(args.out, "model"))
+            print(f"evaluating the best checkpoint: {best_steps} steps (validation IoU {best:.3f})", flush=True)
     train_min = round((time.time() - t0) / 60, 1)
 
     seeds = range(5000, 5000 + args.eval_episodes)
@@ -211,7 +245,12 @@ def main():
             f"Swarm of {args.n_drones} drones sharing one confidence map, one shared policy. Reward: "
             f"{args.swarm_reward}, overlap penalty {args.w_prox}, team spirit {args.team_spirit}, refresh credit "
             f"{args.w_refresh}, other drones {'hidden' if args.no_others else 'observed'}"
-            f"{', fire-age channel' if args.fire_age_obs else ''}{', trails' if args.others_trail else ''}. ")
+            f"{', fire-age channel' if args.fire_age_obs else ''}{', trails' if args.others_trail else ''}"
+            f"{f', IoU reward weight {args.w_acc}' if args.w_acc is not None else ''}"
+            f"{f', burnt-out fire penalty {args.w_ghost}' if args.w_ghost else ''}"
+            f"{f', Voronoi ownership (outside x {args.voronoi})' if args.voronoi is not None else ''}"
+            f"{', drone id' if args.agent_id else ''}"
+            f"{f', best validation checkpoint ({best_steps} steps)' if args.keep_best and best_steps else ''}. ")
     lines = [head + f"Size {args.size}, {args.max_steps} steps, fire every "
              f"{args.fire_every}, wind {'strong' if args.wind else 'light'}, new fire rate {args.eval_new_rate}, "
              f"{args.eval_episodes} missions per cell (seeds {seeds[0]}-{seeds[-1]}), mean +- 95% interval. IoU of the "
@@ -239,7 +278,8 @@ def main():
     with open(os.path.join(args.out, "summary.md"), "w") as f:
         f.write(text + "\n")
     with open(os.path.join(args.out, "results.json"), "w") as f:
-        json.dump({"args": vars(args), "train_minutes": train_min, "curve": log, "final": final}, f, indent=1)
+        json.dump({"args": vars(args), "train_minutes": train_min, "curve": log, "final": final,
+                   "best_steps": best_steps if args.keep_best else None}, f, indent=1)
 
 
 if __name__ == "__main__":
