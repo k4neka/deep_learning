@@ -105,6 +105,10 @@ def main():
     ap.add_argument("--voronoi", type=float, default=None,
                     help="indep credit outside the drone's own Voronoi region counts x this (0 = only own region)")
     ap.add_argument("--agent-id", action="store_true", help="extra channel: the drone's index")
+    ap.add_argument("--burnout", type=int, default=0,
+                    help="map rule: fire nobody looked at for more than this many steps leaves the map (0 = off; 40)")
+    ap.add_argument("--w-fire", type=float, default=0.0,
+                    help="penalty per known fire nobody looked at for 20+ steps, own credit for refreshing one")
     ap.add_argument("--keep-best", action="store_true", help="evaluate the best validation checkpoint, not the last")
     ap.add_argument("--val-episodes", type=int, default=12, help="validation missions per check (--keep-best)")
     ap.add_argument("--chunks", type=int, default=8, help="training pieces; the model is checked after each")
@@ -140,7 +144,8 @@ def main():
                    wind_obs=args.wind_obs, n_drones=args.n_drones, swarm_reward=args.swarm_reward,
                    w_prox=args.w_prox, others_channel=not args.no_others, team_spirit=args.team_spirit,
                    w_refresh=args.w_refresh, fire_age_obs=args.fire_age_obs, others_trail=args.others_trail,
-                   w_ghost=args.w_ghost, voronoi=args.voronoi, agent_id=args.agent_id)
+                   w_ghost=args.w_ghost, voronoi=args.voronoi, agent_id=args.agent_id, burnout=args.burnout,
+                   w_fire=args.w_fire)
     n_extra = (0 if args.no_others else 1) + int(args.fire_age_obs) + int(args.others_trail) + int(args.agent_id)
     metrics = SWARM_METRICS + (ALT_METRICS if altitude else [])
     print(f"Swarm | {args.n_drones} drones | reward {args.swarm_reward} | overlap penalty {args.w_prox} | "
@@ -250,6 +255,8 @@ def main():
             f"{f', burnt-out fire penalty {args.w_ghost}' if args.w_ghost else ''}"
             f"{f', Voronoi ownership (outside x {args.voronoi})' if args.voronoi is not None else ''}"
             f"{', drone id' if args.agent_id else ''}"
+            f"{f', burn-out map rule {args.burnout} steps (for every policy)' if args.burnout else ''}"
+            f"{f', per-fire attention {args.w_fire}' if args.w_fire else ''}"
             f"{f', best validation checkpoint ({best_steps} steps)' if args.keep_best and best_steps else ''}. ")
     lines = [head + f"Size {args.size}, {args.max_steps} steps, fire every "
              f"{args.fire_every}, wind {'strong' if args.wind else 'light'}, new fire rate {args.eval_new_rate}, "

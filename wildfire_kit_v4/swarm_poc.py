@@ -52,6 +52,18 @@ Options added after greedy flying high beat the swarm (2 Dec 2026, "v2"; all off
   - agent_id: one more channel, constant = drone index / (N - 1). With one shared network the drones otherwise cannot
     tell themselves apart (usual remedy in parameter-shared multi-agent RL, e.g. MAPPO); greedy's task allocation
     also depends on drone order, which the imitation can then copy.
+  Options added 4 Dec 2026 ("v5", after watching the videos; off by default):
+  - burnout=T: a map rule for the whole team (and the baselines): a cell the shared map shows burning that nobody has
+    looked at for more than T steps leaves the map (its confidence goes back to "unknown"). A cell burns at most 40
+    steps in this fire model (BURN_TIME, fire every step), so after T = 40 it has burnt out for sure; without the rule
+    burnt-out fire stays on the map until someone looks again, and once all fire is out a few such cells make the
+    IoU 0 for the rest of the mission.
+  - w_fire: per-fire attention. The fire on the map is split into fires (connected groups, fragments within 2 cells
+    joined); every step each drone pays w_fire x (number of fires none of whose cells anyone has looked at for more
+    than FIRE_STALE steps), and the drone whose look makes such a fire fresh again gets w_fire x FIRE_CREDIT. The cell
+    rewards make a big fire worth more than a small one, so the drones bunched on one fire; this counts fires.
+  - metrics iou_fire (mean IoU over the steps with fire burning) and iou_total (all overlap / all union over the
+    mission), next to iou (mean per-step IoU, 1 when nothing burns and nothing is on the map).
   Channel order: single-drone channels, other drones, fire age, trails, drone id (new channels last, so an older model can be
   loaded with zero weights on them).
 
@@ -63,17 +75,20 @@ import gymnasium as gym
 from gymnasium import spaces
 from stable_baselines3.common.vec_env import VecEnv, SubprocVecEnv, DummyVecEnv
 
+from scipy.ndimage import label as nd_label, binary_dilation, minimum as nd_minimum
 from poc import (PoCCore, MOVES, MOVE, HOVER, UP, DOWN, HEAT, DMG_RATE, OBS, R, R_ALT, AGE_CAP, Lawnmower,
                  step_towards, E_, W_, N_, S_)
 
 TRAIL = 12                                                        # steps of the other drones' trails (others_trail)
 GHOST_CREDIT = 10.0                                               # own credit for clearing burnt-out fire (w_ghost)
+FIRE_STALE = 20                                                   # a known fire nobody looked at for longer is stale
+FIRE_CREDIT = 10.0                                                # own credit for making a stale fire fresh (w_fire)
 
 
 class PoCSwarm(PoCCore):
     def __init__(self, n_drones=3, swarm_reward="marginal", w_prox=0.0, others_channel=True, team_spirit=0.0,
                  w_refresh=0.0, fire_age_obs=False, others_trail=False, w_ghost=0.0, voronoi=None, agent_id=False,
-                 **kw):
+                 burnout=0, w_fire=0.0, **kw):
         super().__init__(**kw)
         assert swarm_reward in ("team", "marginal", "indep")
         self.n_drones, self.swarm_reward, self.w_prox = n_drones, swarm_reward, w_prox
@@ -81,6 +96,7 @@ class PoCSwarm(PoCCore):
         self.team_spirit = team_spirit
         self.w_refresh, self.fire_age_obs, self.others_trail = w_refresh, fire_age_obs, others_trail
         self.w_ghost, self.voronoi, self.agent_id = w_ghost, voronoi, agent_id
+        self.burnout, self.w_fire = int(burnout), float(w_fire)
         assert voronoi is None or swarm_reward == "indep", "voronoi works on the indep credit"
         self.n_ch_single = self.n_ch
         self.n_ch = (self.n_ch + (1 if others_channel else 0) + (1 if fire_age_obs else 0) + (1 if others_trail else 0)
@@ -103,6 +119,8 @@ class PoCSwarm(PoCCore):
         self.drone_alt_steps = np.zeros((N, 3))
         self.overlap_sum = 0.0
         self.trails = [[d["pos"].copy()] for d in self.drones]
+        self.inter_sum = self.union_sum = self.fire_iou_sum = 0.0
+        self.fire_iou_n = 0
         for i in range(N):
             self._load(i)
             self._sense()
@@ -177,6 +195,11 @@ class PoCSwarm(PoCCore):
             w.step()
             self.F_ever |= w.burning
             self._track_foci(before)
+        if self.burnout:                                          # burnt out for sure: off the map
+            stale = self.B & ((self.t - self.last_seen) > self.burnout)
+            if stale.any():
+                self.B[stale] = False
+                self.L[stale] = np.minimum(self.L[stale], 0.0)
         fix, age_r, dmg, lost = np.zeros(N), np.zeros(N), np.zeros(N), np.zeros(N)
         order = [(self.order + k) % N for k in range(N)]          # 3) drones look one after the other (rotating)
         self.order = (self.order + 1) % N
@@ -192,7 +215,7 @@ class PoCSwarm(PoCCore):
                 own = self._own_share()
                 k = own + self.voronoi * (1.0 - own)
                 fix_alone, age_alone = fix_alone * k, age_alone * k
-        refresh, cleared = np.zeros(N), np.zeros(N)
+        refresh, cleared, freshened = np.zeros(N), np.zeros(N), np.zeros(N)
         for i in order:
             self._load(i)
             if self.alive:
@@ -202,7 +225,11 @@ class PoCSwarm(PoCCore):
                     before = self._forget_value()
                 if self.w_ghost:
                     g_before = self._ghost_value()
+                if self.w_fire:
+                    s_before = self._stale_fires()
                 f, _nov, a_r, dwell = self._sense()
+                if self.w_fire:
+                    freshened[i] = s_before - self._stale_fires()
                 if self.w_refresh:
                     refresh[i] = before - self._forget_value()
                 if self.w_ghost:
@@ -223,6 +250,12 @@ class PoCSwarm(PoCCore):
         overlap = self._overlap(self._views())
         self.overlap_sum += float(overlap[[d["alive"] for d in self.drones]].mean()) if any(d["alive"] for d in self.drones) else 0.0
         acc = self.acc()                                          # 4) shared terms
+        Fb = w.burning
+        self.inter_sum += float((self.B & Fb).sum())
+        self.union_sum += float((self.B | Fb).sum())
+        if Fb.any():
+            self.fire_iou_sum += acc
+            self.fire_iou_n += 1
         if w.burning.any():
             self.fire_age_sum += float(np.minimum(60, self.t - self.last_seen[w.burning]).mean())
             self.fire_steps += 1
@@ -240,11 +273,16 @@ class PoCSwarm(PoCCore):
         if self.w_ghost:
             ghost = self._ghost_value()
             r = r - self.w_ghost * ghost + self.w_ghost * GHOST_CREDIT * cleared
+        stale_fires = 0
+        if self.w_fire:
+            stale_fires = self._stale_fires()
+            r = r - self.w_fire * stale_fires + self.w_fire * FIRE_CREDIT * freshened
         if self.team_spirit:
             r = (1.0 - self.team_spirit) * r + self.team_spirit * r.mean()
         self.acc_sum += acc
         parts = [dict(acc=acc, fix=fix_c[i] / z, age=age_c[i], rev=rev[i], forget=forgotten, dmg=dmg[i],
-                      loss=lost[i], overlap=overlap[i], refresh=refresh[i], ghost=ghost, cleared=cleared[i])
+                      loss=lost[i], overlap=overlap[i], refresh=refresh[i], ghost=ghost, cleared=cleared[i],
+                      stale_fires=stale_fires, freshened=freshened[i])
                  for i in range(N)]
         done = self.t >= self.max_steps or (self.end_on_loss and not any(d["alive"] for d in self.drones))
         return r, done, parts
@@ -271,6 +309,17 @@ class PoCSwarm(PoCCore):
             near = d == d.min(axis=0)
             out[i] = float((near[i] / near.sum(axis=0)).mean())
         return out
+
+    def _stale_fires(self):
+        """Number of fires on the shared map (connected groups, fragments within 2 cells joined) none of whose cells
+        anyone has looked at for more than FIRE_STALE steps."""
+        if not self.B.any():
+            return 0
+        lab, n = nd_label(binary_dilation(self.B, iterations=2), structure=np.ones((3, 3)))
+        lab = np.where(self.B, lab, 0)
+        ids = np.unique(lab[lab > 0])
+        fresh_age = np.asarray(nd_minimum(self.t - self.last_seen, labels=lab, index=ids))
+        return int((fresh_age > FIRE_STALE).sum())
 
     def _ghost_value(self):
         """Cells the shared map shows burning that do not burn (any more), over z (as the fix credit)."""
@@ -336,7 +385,9 @@ class PoCSwarm(PoCCore):
                  alt_low=self.alt_steps[0] / (T * N), alt_med=self.alt_steps[1] / (T * N),
                  alt_high=self.alt_steps[2] / (T * N), dwell_frac=self.dwell / (T * N),
                  lost=float(np.mean([not d["alive"] for d in self.drones])),
-                 overlap=self.overlap_sum / T)
+                 overlap=self.overlap_sum / T,
+                 iou_fire=self.fire_iou_sum / self.fire_iou_n if self.fire_iou_n else 1.0,
+                 iou_total=self.inter_sum / self.union_sum if self.union_sum > 0 else 1.0)
         return m
 
 
@@ -481,10 +532,13 @@ class SwarmLawnmower:
 class SwarmGreedy:
     """Greedy with task allocation: each drone goes to the known burning cell seen longest ago that no other drone
     has claimed (claims are cells within 2R of a target already taken); with no free target it sweeps its own
-    strip. Medium altitude by default; alt=2 flies high (climbs first, claims scaled to the high view)."""
+    strip. Medium altitude by default; alt=2 flies high (climbs first, claims scaled to the high view).
+    claims=False (4 Dec 2026): no task allocation: every drone goes to the stalest known fire cell (the nearest one
+    among equally stale cells) and nobody sweeps while fire is known; the drones then stay on the fire, like the
+    single-drone greedy."""
 
-    def __init__(self, alt=1):
-        self.alt = alt
+    def __init__(self, alt=1, claims=True):
+        self.alt, self.claims = alt, claims
 
     def reset(self, core):
         self.sweep = SwarmLawnmower(self.alt)
@@ -501,7 +555,7 @@ class SwarmGreedy:
         claimed = []
         for i, d in enumerate(core.drones):
             free = np.ones(len(xs), dtype=bool)
-            for cx, cy in claimed:
+            for cx, cy in (claimed if self.claims else []):
                 free &= (np.abs(xs - cx) > 2 * r) | (np.abs(ys - cy) > 2 * r)
             if not free.any():
                 out.append(sweep[i])
